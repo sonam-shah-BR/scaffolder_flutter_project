@@ -1,14 +1,17 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'login.dart';
 import 'theme/app_theme.dart';
-import 'ui/hello_page.dart';
+import 'ui/login_page.dart';
 
 const String appTitle = 'Hello Scaffold';
 
 /// The application: a [MaterialApp] themed from the design tokens (light and dark, following the device) around the
-/// first screen.
+/// first screen, the login screen. [signIn] checks the credentials (the local stand-in unless a test passes its own).
 class HelloApp extends StatelessWidget {
-  const HelloApp({super.key});
+  const HelloApp({this.signIn = const StandInSignIn(), super.key});
+
+  final SignIn signIn;
 
   @override
   Widget build(BuildContext context) {
@@ -16,7 +19,7 @@ class HelloApp extends StatelessWidget {
       title: appTitle,
       theme: buildTheme(Brightness.light),
       darkTheme: buildTheme(Brightness.dark),
-      home: const HelloPage(title: appTitle),
+      home: LoginPage(signIn: signIn, title: appTitle),
     );
   }
 }
