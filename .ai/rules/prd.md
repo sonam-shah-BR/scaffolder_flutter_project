@@ -1,0 +1,27 @@
+# Rule: PRDs
+
+Every feature lives in `.ai/specs/FEAT-<nnn>-<slug>/` with `prd.md` and `acceptance.json`. No code before both exist.
+
+## prd.md structure (in this order)
+1. **Objective**: 1-2 sentences, who benefits and what changes.
+2. **User stories & acceptance criteria**: one line each, `- **AC-001** Given ..., when ..., then ...`.
+3. **Permissions & roles**: who may, who must be refused (and with which status).
+4. **Data & validation**: fields, types, lengths, nullability, units.
+5. **Contract impact**: endpoints, status codes, error payloads, migrations.
+6. **UI & design**: the frame being built, the states of each screen, the components to reuse, any new tokens, the exact copy, responsive and accessibility behaviour. `No UI change.` when the feature has no screen. Without this section the spec fails.
+7. **API integration**: every operation the feature calls, written `` `GET /path` `` the way the documentation writes it, with what it is for, how requests are authenticated, what the user sees when each fails, and how the fields map to the screen. `No API calls.` when it calls none. Each operation must exist in the imported API documentation (`.ai/api/`), or the spec fails.
+8. **Out of scope**.
+9. **Verification map** (lives in `acceptance.json`).
+
+## Writing acceptance criteria
+- Observable from outside the system. "Returns 404 with `{"detail": "..."}`", not "handles missing users well".
+- One behaviour per criterion; split "and" sentences.
+- Always include: the unhappy paths (validation, not found, unauthorized), empty/boundary values, and idempotency where it applies.
+- No implementation words (no class or table names).
+- IDs are stable (`AC-001`...). Never renumber; retire by striking through, not deleting.
+
+## acceptance.json
+- Each check has `id`, `name`, `covers` (AC ids), `type` (`http` | `cmd` | `file`) and an `expect`/`run`.
+- Every AC is covered by at least one check; every check covers at least one AC. `./scripts/sdlc facts` fails otherwise.
+- Prefer `http` checks against the running system. Use `cmd` to tie an AC to one specific test (`flutter test path/to/file_test.dart --plain-name "AC-001"`).
+- A check you cannot run in some runtime declares `needs` (e.g. `["db"]`) instead of being weakened.

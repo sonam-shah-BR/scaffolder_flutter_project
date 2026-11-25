@@ -1,0 +1,203 @@
+{
+  "feature": "FEAT-001",
+  "checks": [
+    {
+      "id": "CHK-001",
+      "name": "The app opens on the login screen",
+      "covers": [
+        "AC-001"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-001\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-002",
+      "name": "An empty or blank username is refused",
+      "covers": [
+        "AC-002"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-002\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-003",
+      "name": "An empty password is refused",
+      "covers": [
+        "AC-003"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-003\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-004",
+      "name": "A username over 50 characters is refused",
+      "covers": [
+        "AC-004"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-004\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-005",
+      "name": "Valid credentials open the Home screen with a welcome",
+      "covers": [
+        "AC-005"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-005\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-006",
+      "name": "Wrong credentials show an error and stay on login",
+      "covers": [
+        "AC-006"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-006\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-007",
+      "name": "The button shows progress and ignores taps while signing in",
+      "covers": [
+        "AC-007"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-007\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-008",
+      "name": "The password can be shown and hidden",
+      "covers": [
+        "AC-008"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-008\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-009",
+      "name": "Forgot password shows a not-available message",
+      "covers": [
+        "AC-009"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-009\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-010",
+      "name": "Home opens the Hello screen",
+      "covers": [
+        "AC-010"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-010\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-011",
+      "name": "Back from Home does not return to login",
+      "covers": [
+        "AC-011"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/login_page_test.dart --plain-name \"AC-011\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    }
+  ]
+}

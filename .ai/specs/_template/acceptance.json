@@ -1,0 +1,15 @@
+{
+  "feature": "{{ID}}",
+  "checks": [
+    {
+      "id": "CHK-001",
+      "name": "TODO: what fact does this check prove?",
+      "covers": ["AC-001"],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/TODO_test.dart --plain-name \"AC-001\"",
+      "stdoutContains": ["All tests passed!"],
+      "expectExit": 0
+    }
+  ]
+}

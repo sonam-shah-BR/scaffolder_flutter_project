@@ -1,0 +1,37 @@
+---
+name: write-prd
+description: Turn a feature request into a testable PRD (acceptance criteria) plus acceptance.json checks. Use before writing any code for a new feature or a change in behaviour.
+---
+
+# Write a PRD
+
+**Goal**: a spec so precise that "done" can be proven by running the system.
+
+## Steps
+1. `./scripts/sdlc new <slug>` (skip if the folder exists). Open `.ai/specs/FEAT-xxx-<slug>/prd.md`.
+2. Restate the request in one or two sentences under **Objective**. If you cannot, ask the requester; do not guess.
+3. Enumerate behaviours as acceptance criteria, one line each: `- **AC-001** Given ..., when ..., then ...`.
+   - Happy path first, then each validation rule, not-found, unauthorized, empty and boundary case.
+   - Observable from outside (HTTP status/body, page content, file/command result). No class or table names.
+4. Fill **Permissions**, **Data & validation**, **Contract impact**, **UI & design** (the frame, every state of every screen, new tokens, exact copy: `No UI change.` if there is no screen; reference images go in the spec folder's `design/`: `./scripts/sdlc design import <pdf, image or Figma link> --feature FEAT-xxx` puts them there), **API integration** (every operation the feature calls as `` `GET /path` ``, exactly as `./scripts/sdlc api list` shows it; `No API calls.` if none; the spec fails on an operation that is not documented, and `./scripts/sdlc api import <file or link>` brings the documentation in), **Out of scope**. Anything you assumed goes into an "Open questions" list at the end instead of being silently decided.
+5. Write `acceptance.json`: for every AC at least one check (see the write-fact-checks skill). Prefer `http` against the running system.
+6. Delete every `TODO(prd)` marker. Run `./scripts/sdlc facts --feature FEAT-xxx --runtime none`: traceability must pass (checks needing the runtime are skipped at this point; that is fine).
+
+## Have a requirements document instead?
+`./scripts/sdlc spec requirements.pdf` has an agent draft `prd.md` and `acceptance.json` from it (each criterion cites its source), and the tool checks the draft is well-formed.
+The draft is still **yours to review** (skill `review-spec`): the tool checks its form, not whether it says the right thing.
+
+## Then hand it over
+`./scripts/sdlc implement FEAT-xxx` gives the finished PRD and checks to your agent as its prompt, installs the dependencies it adds,
+and verifies the result. Whatever you leave vague, the agent will have to guess: it is told to ask (stop) instead of guessing, so unclear specs cost a round trip.
+
+## Exit criteria
+- Every AC has >= 1 check, every check cites an AC.
+- A reviewer who never saw the request can tell exactly what to build and how it will be verified.
+
+## Pitfalls
+- Vague words ("fast", "user-friendly", "handles errors"): replace with numbers and status codes.
+- Criteria that restate the implementation. Describe behaviour, not design.
+- Forgetting the unhappy paths: that is where most bugs live.
+
+Reference: `.ai/rules/prd.md`, worked example `.ai/specs/FEAT-000-hello-world/`.

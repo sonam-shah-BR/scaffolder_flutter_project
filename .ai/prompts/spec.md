@@ -1,0 +1,94 @@
+# Task: turn a requirements document into a specification ({{feature}})
+
+You are preparing a specification. A human reviews it first; a developer agent then implements it. Write **exactly two files** in
+`{{specDir}}/`: `prd.md` and `acceptance.json`. Do not write code or tests, and do not touch any other file.
+
+## The source document
+
+- File: `{{sourceName}}` (a copy is at `{{sourcePath}}`: read the original with your own file tools if the text below looks incomplete)
+- Scope: {{focus}}
+- Text extraction: {{extractor}}
+
+````text
+{{sourceText}}
+````
+
+## prd.md
+
+Follow `.ai/rules/prd.md` and the playbook `.ai/skills/write-prd/SKILL.md`. `.ai/specs/FEAT-000-hello-world/` is a worked example of the exact format.
+
+- First lines: `# {{feature}}: <short title>`, then `Status: Draft (generated from {{sourceName}}; a human must review it before implementation)`.
+  The title names the **feature**, in two to four words (`Customer Login`, `Password Reset`), not the document (`Requirements`): the spec folder is named after it.
+- **Objective**, then **User stories & acceptance criteria**, then Permissions & roles, Data & validation, Contract impact, **UI & design** (see below), **API integration** (see below), Out of scope, Verification map.
+- Every acceptance criterion is one line: `- **AC-001** Given ..., when ..., then ... (Source: <page or section of the document>)`.
+  - One observable behaviour per criterion. Observable from outside: HTTP status and body, page content, a command's result, a file.
+  - Include the unhappy paths the document implies: validation errors, not found, unauthorized, boundaries (0, 1, max, max+1), empty states.
+  - Quote numbers, limits, status codes and wording **exactly as the document states them**.
+  - **Never invent requirements.** If a criterion cannot be made testable without filling a gap, use the repository's conventions
+    (`.ai/rules/mobile-flutter.md`) and record the gap in the last section as a line starting with `ASSUMPTION:`.
+  - Requirements that cannot be verified through HTTP, commands or files (performance targets, process, policy) do **not** become
+    criteria: list them under "Out of scope / not machine-verifiable" with their source.
+  - What a screen looks like (layout, states, copy, the frame in the design file) goes in the **UI & design** section, not in criteria, and is never invented: see below.
+- Finish with a section **Assumptions & open questions**: every assumption, ambiguity or question for the document's author, one per line. Nothing is silently decided.
+- No `TODO(prd)` markers anywhere.
+
+## UI & design (a section of prd.md, always present)
+
+Heading `## 6. UI & design`. If the document says nothing about screens for this scope, the section is the single line `No UI change.` Otherwise it lists, from the document only:
+the design source (a link or frame name the document gives, else `none`), each screen and its states (loading, empty, error, success), the components it reuses, the new
+design tokens it needs (colours, spacing, sizes the document names; else `none`), the exact copy, and responsive and accessibility behaviour. Anything the document leaves open becomes an
+`ASSUMPTION:` line. Do not write `.ai/design/tokens.json`: that file is not yours to change.
+
+## Design (read-only)
+
+{{designReferences}}
+
+These are the screens to build. The **UI & design** section below is written from them.
+
+## API documentation
+
+{{apiReferences}}
+
+## API integration (a section of prd.md, always present)
+
+Heading `## 7. API integration`. If the scope above calls no API, the section is the single line `No API calls.` Otherwise it lists:
+- **Operations**: every operation the feature calls, one per line, in backticks exactly as the documentation above writes it (`` `GET /path` ``), with what it is for and which screen or state calls it.
+  Use only operations that appear in the documentation above: the tool rejects the spec if one does not. If the document needs a call that is not documented, do not invent one: list it as an `ASSUMPTION:` and an open question.
+- **Documentation**: which of the documents above they come from. **Authentication**: the scheme the documentation names and what the screen does when a request is refused (401, 403).
+- **Failure behaviour**: what the user sees for each documented error response, a server error, a timeout, and offline: from the requirements document, else as an `ASSUMPTION:`.
+- **Data mapping**: which response fields are shown or stored, and how a missing or null one is handled. Take field names from the documentation, never from memory.
+Acceptance criteria stay observable from outside (what the screen shows when an operation succeeds or fails); they do not name functions or libraries.
+
+## acceptance.json
+
+Format: `{ "feature": "{{feature}}", "checks": [ ... ] }`. Every acceptance criterion needs at least one check; every check lists the criteria it proves in `covers`.
+See `.ai/skills/write-fact-checks/SKILL.md`. In short:
+
+```json
+{
+  "id": "CHK-001",
+  "name": "The plans screen lists the Pro plan",
+  "covers": ["AC-002"],
+  "type": "cmd",
+  "cwd": "mobile",
+  "run": "flutter test test/ui/plans_page_test.dart --plain-name \"AC-002\"",
+  "stdoutContains": ["All tests passed!"],
+  "expectExit": 0
+}
+```
+
+- `type` is `http` (call the running system; `target` must be one of: {{targets}}), `cmd` (run a command and check its exit code) or `file` (a file exists / contains something).
+- An `http` check is a single request: it cannot reuse a value (such as a token) returned by an earlier request. For multi-step behaviour use a `cmd` check
+  that runs a test **you name**, for example `"run": "flutter test test/ui/plans_page_test.dart --plain-name \"AC-002\""` with `"cwd"` set to the mobile directory, and `"stdoutContains": ["All tests passed!"]` so that a skipped test cannot pass.
+  The developer agent will be told to write a test with exactly that name.
+- Check ids are `CHK-001`, `CHK-002`, ... Do not weaken a check to make it easy: it must fail when the behaviour is wrong.
+
+## Rules
+
+- Write only `{{specDir}}/prd.md` and `{{specDir}}/acceptance.json`. Both files must be complete, valid, and consistent with each other.
+- Do **not** run `git commit`, `git push` or change git configuration.
+- If the document is empty, unreadable, or contains nothing for the scope above: write your explanation to `{{questionsFile}}` and stop. Do not make up a specification.
+
+## Final message
+
+How many acceptance criteria and checks you wrote, which parts of the document you left out and why, and your assumptions and open questions.

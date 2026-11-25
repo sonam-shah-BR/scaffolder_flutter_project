@@ -1,0 +1,403 @@
+{
+  "version": 1,
+  "project": "hello-scaffold",
+  "stages": [
+    "static",
+    "unit",
+    "build",
+    "contract",
+    "facts",
+    "security"
+  ],
+  "loop": {
+    "maxIterations": 5,
+    "noProgressLimit": 2,
+    "failFast": true
+  },
+  "agent": {
+    "preset": "claude",
+    "command": "claude -p --permission-mode acceptEdits --allowedTools \"Read\" \"Edit\" \"Write\" \"Glob\" \"Grep\" \"Bash\"",
+    "presets": [
+      {
+        "id": "claude",
+        "label": "Claude Code (claude -p)",
+        "mode": "headless",
+        "command": "claude -p --permission-mode acceptEdits --allowedTools \"Read\" \"Edit\" \"Write\" \"Glob\" \"Grep\" \"Bash\"",
+        "program": "claude",
+        "install": "npm install -g @anthropic-ai/claude-code",
+        "docs": "https://code.claude.com/docs/en/headless"
+      },
+      {
+        "id": "codex",
+        "label": "OpenAI Codex (codex exec)",
+        "mode": "headless",
+        "command": "codex exec --sandbox workspace-write -",
+        "program": "codex",
+        "install": "npm install -g @openai/codex",
+        "docs": "https://developers.openai.com/codex/noninteractive"
+      },
+      {
+        "id": "gemini",
+        "label": "Google Gemini CLI (gemini -p)",
+        "mode": "headless",
+        "command": "gemini --approval-mode yolo -p \"Carry out the instructions given above.\"",
+        "program": "gemini",
+        "install": "npm install -g @google/gemini-cli",
+        "docs": "https://geminicli.com/docs/cli/headless/"
+      },
+      {
+        "id": "copilot",
+        "label": "GitHub Copilot CLI (copilot -p)",
+        "mode": "headless",
+        "command": "copilot -p \"Read {prompt_file} and do exactly what it says.\" --allow-all-tools",
+        "program": "copilot",
+        "install": "npm install -g @github/copilot",
+        "docs": "https://docs.github.com/en/copilot/how-tos/copilot-cli/automate-copilot-cli/run-cli-programmatically"
+      },
+      {
+        "id": "cursor",
+        "label": "Cursor CLI (cursor-agent -p)",
+        "mode": "headless",
+        "command": "cursor-agent -p --force \"Read {prompt_file} and do exactly what it says.\"",
+        "program": "cursor-agent",
+        "install": "see https://cursor.com/cli",
+        "docs": "https://cursor.com/docs/cli/headless"
+      },
+      {
+        "id": "claude-desktop",
+        "label": "Claude desktop engine (unattended)",
+        "mode": "headless",
+        "command": "{claude_desktop} -p --permission-mode acceptEdits --allowedTools \"Read\" \"Edit\" \"Write\" \"Glob\" \"Grep\" \"Bash\"",
+        "program": "{claude_desktop}",
+        "install": "install the Claude desktop app: https://claude.ai/download",
+        "docs": "https://code.claude.com/docs/en/desktop"
+      },
+      {
+        "id": "handoff-claude",
+        "label": "Claude desktop app (you drive it)",
+        "mode": "handoff",
+        "command": "handoff:claude",
+        "program": "",
+        "install": "install the Claude desktop app: https://claude.ai/download",
+        "docs": "https://code.claude.com/docs/en/desktop"
+      },
+      {
+        "id": "handoff-cursor",
+        "label": "Cursor (you drive it)",
+        "mode": "handoff",
+        "command": "handoff:cursor",
+        "program": "",
+        "install": "install Cursor: https://cursor.com/download",
+        "docs": "https://cursor.com/docs"
+      },
+      {
+        "id": "handoff-vscode",
+        "label": "VS Code (you drive it)",
+        "mode": "handoff",
+        "command": "handoff:vscode",
+        "program": "",
+        "install": "install VS Code: https://code.visualstudio.com/download",
+        "docs": "https://code.visualstudio.com/docs/copilot/agents/overview"
+      }
+    ],
+    "desktopApps": [
+      {
+        "id": "claude",
+        "label": "Claude desktop app",
+        "open": {
+          "macos": [
+            [
+              "open",
+              "claude://code/new?q={query}"
+            ]
+          ],
+          "windows": [
+            [
+              "cmd",
+              "/c",
+              "start",
+              "",
+              "claude://code/new?q={query}"
+            ]
+          ],
+          "linux": [
+            [
+              "xdg-open",
+              "claude://code/new?q={query}"
+            ]
+          ]
+        },
+        "detect": {
+          "macos": [
+            "/Applications/Claude.app",
+            "~/Applications/Claude.app"
+          ],
+          "windows": [
+            "%LOCALAPPDATA%\\AnthropicClaude",
+            "%LOCALAPPDATA%\\Programs\\Claude"
+          ],
+          "which": []
+        },
+        "steps": "In the Claude desktop app's Code tab a new session opens with the instruction in the prompt box (it is also on your clipboard). Choose this project's folder, check the permission mode, and send it.",
+        "install": "install the Claude desktop app: https://claude.ai/download",
+        "docs": "https://code.claude.com/docs/en/desktop"
+      },
+      {
+        "id": "cursor",
+        "label": "Cursor",
+        "open": {
+          "macos": [
+            [
+              "open",
+              "-a",
+              "Cursor",
+              "{dir}"
+            ]
+          ],
+          "windows": [
+            [
+              "cursor",
+              "{dir}"
+            ]
+          ],
+          "linux": [
+            [
+              "cursor",
+              "{dir}"
+            ]
+          ]
+        },
+        "detect": {
+          "macos": [
+            "/Applications/Cursor.app",
+            "~/Applications/Cursor.app"
+          ],
+          "windows": [
+            "%LOCALAPPDATA%\\Programs\\cursor"
+          ],
+          "which": [
+            "cursor"
+          ]
+        },
+        "steps": "Cursor opens on this project. Open its agent chat, paste the instruction (it is on your clipboard) and let the agent work.",
+        "install": "install Cursor: https://cursor.com/download",
+        "docs": "https://cursor.com/docs"
+      },
+      {
+        "id": "vscode",
+        "label": "VS Code",
+        "open": {
+          "macos": [
+            [
+              "open",
+              "-a",
+              "Visual Studio Code",
+              "{dir}"
+            ]
+          ],
+          "windows": [
+            [
+              "code",
+              "{dir}"
+            ]
+          ],
+          "linux": [
+            [
+              "code",
+              "{dir}"
+            ]
+          ]
+        },
+        "detect": {
+          "macos": [
+            "/Applications/Visual Studio Code.app",
+            "~/Applications/Visual Studio Code.app"
+          ],
+          "windows": [
+            "%LOCALAPPDATA%\\Programs\\Microsoft VS Code"
+          ],
+          "which": [
+            "code"
+          ]
+        },
+        "steps": "VS Code opens on this project. Open the agent chat of the extension you use (Copilot Chat in Agent mode, or the Claude Code panel), paste the instruction (it is on your clipboard) and let it work.",
+        "install": "install VS Code: https://code.visualstudio.com/download",
+        "docs": "https://code.visualstudio.com/docs/copilot/agents/overview"
+      }
+    ],
+    "timeoutSeconds": 900,
+    "prompts": {
+      "prd": ".ai/prompts/prd.md",
+      "spec": ".ai/prompts/spec.md",
+      "specFix": ".ai/prompts/spec-fix.md",
+      "implement": ".ai/prompts/implement.md",
+      "heal": ".ai/prompts/heal.md"
+    }
+  },
+  "integrity": {
+    "protected": [
+      ".ai/sdlc.json",
+      "scripts/sdlc",
+      "scripts/sdlc.cmd",
+      "scripts/sdlc.py",
+      ".github/workflows/",
+      ".ai/api/"
+    ],
+    "protectedWhileHealing": [
+      ".ai/specs/"
+    ],
+    "guarded": [
+      ".ai/design/"
+    ]
+  },
+  "setup": [
+    {
+      "id": "mobile.install",
+      "label": "Install mobile dependencies (flutter pub get)",
+      "component": "mobile",
+      "cwd": "mobile",
+      "toolchain": "flutter",
+      "manifests": [
+        "mobile/pubspec.yaml"
+      ],
+      "marker": "mobile/.dart_tool",
+      "cmd": "flutter pub get --enforce-lockfile",
+      "lockfile": "pubspec.lock",
+      "fallbackCmd": "flutter pub get",
+      "tools": [
+        "flutter"
+      ]
+    }
+  ],
+  "gates": [
+    {
+      "id": "mobile.analyze",
+      "label": "Mobile analysis & format (flutter analyze, dart format)",
+      "stage": "static",
+      "component": "mobile",
+      "cwd": "mobile",
+      "cmd": "flutter analyze --fatal-infos && dart format --output=none --set-exit-if-changed .",
+      "required": true,
+      "timeoutSeconds": 600,
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      }
+    },
+    {
+      "id": "repo.design",
+      "label": "Design tokens in sync, no hard-coded design values",
+      "stage": "static",
+      "component": "repo",
+      "cwd": ".",
+      "cmd": "python3 scripts/sdlc.py design check",
+      "required": true,
+      "timeoutSeconds": 120
+    },
+    {
+      "id": "repo.api",
+      "label": "Imported API documentation unchanged, its index current",
+      "stage": "static",
+      "component": "repo",
+      "cwd": ".",
+      "cmd": "python3 scripts/sdlc.py api check",
+      "required": true,
+      "timeoutSeconds": 120
+    },
+    {
+      "id": "mobile.unit",
+      "label": "Mobile unit & widget tests (flutter test, coverage >= 70%)",
+      "stage": "unit",
+      "component": "mobile",
+      "cwd": "mobile",
+      "cmd": "flutter test --coverage && dart run tool/check_coverage.dart --min 70",
+      "required": true,
+      "timeoutSeconds": 900,
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      }
+    },
+    {
+      "id": "mobile.build",
+      "label": "Mobile build check (flutter build bundle)",
+      "stage": "build",
+      "component": "mobile",
+      "cwd": "mobile",
+      "cmd": "flutter build bundle",
+      "required": true,
+      "timeoutSeconds": 900,
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      }
+    },
+    {
+      "id": "repo.secrets",
+      "label": "No secrets committed (built-in scan)",
+      "stage": "security",
+      "component": "repo",
+      "cwd": ".",
+      "cmd": "python3 scripts/sdlc.py secrets",
+      "required": true,
+      "timeoutSeconds": 120
+    }
+  ],
+  "runtime": {
+    "mode": "none",
+    "targets": {},
+    "docker": {
+      "composeFile": "docker-compose.yml",
+      "up": "docker compose up -d --build --wait",
+      "down": "docker compose down --volumes --remove-orphans",
+      "logs": "docker compose logs --no-color --tail=200",
+      "provides": []
+    },
+    "local": {
+      "provides": [],
+      "services": []
+    }
+  },
+  "facts": {
+    "enabled": true,
+    "specsDir": ".ai/specs",
+    "strictSkips": false
+  },
+  "design": {
+    "enforce": true,
+    "tool": "none",
+    "url": "",
+    "tokens": ".ai/design/tokens.json",
+    "outputs": [
+      {
+        "target": "dart",
+        "path": "mobile/lib/theme/tokens.dart"
+      }
+    ],
+    "scan": [
+      {
+        "root": "mobile/lib",
+        "kind": "dart",
+        "extensions": [
+          ".dart"
+        ]
+      }
+    ]
+  },
+  "api": {
+    "enforce": true,
+    "dir": ".ai/api",
+    "manifest": ".ai/api/apis.json"
+  },
+  "deploy": {
+    "target": "none",
+    "script": "scripts/deploy.sh",
+    "environments": [
+      {
+        "name": "staging",
+        "url": "https://staging.example.com"
+      },
+      {
+        "name": "production",
+        "url": "https://example.com"
+      }
+    ]
+  }
+}

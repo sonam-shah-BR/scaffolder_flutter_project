@@ -1,0 +1,40 @@
+# Task: make verification pass (iteration {{iteration}} of {{maxIterations}})
+
+You are healing a failing verification run in this repository. Work only on what the failures below show.
+
+Feature in focus: {{feature}}
+Full evidence report: {{report}}
+
+## Read first
+- `AGENTS.md` (how this repo works) and `.ai/skills/fix-failing-gate/SKILL.md` (the procedure to follow).
+- The relevant rules in `.ai/rules/`.
+- The PRD and `acceptance.json` of the feature under `.ai/specs/`: they define "correct".
+
+## Failures (these are facts, not suggestions)
+{{failures}}
+
+## Already attempted in earlier iterations
+{{previousAttempts}}
+
+If a failure below is the same as one listed above, your previous fix did not work or fixed a symptom. Find the root cause instead of repeating it.
+
+## Files currently changed in the working tree
+```text
+{{changedFiles}}
+```
+
+## Procedure
+1. Reproduce: run the failing command yourself (shown above) and read the real output.
+2. Find the root cause. Say it in one sentence before you edit anything.
+3. Make the smallest change that fixes the cause. Fix the CODE so it meets the spec. If you add a dependency to a manifest, run `./scripts/sdlc sync`.
+4. Re-run just the failing gate: `./scripts/sdlc gates --only <gate-id>`; then the whole `./scripts/sdlc verify`.
+
+## Hard rules (the loop enforces some of these and stops with an integrity violation)
+- DO NOT edit `.ai/sdlc.json`, `scripts/sdlc*`, `.github/workflows/`, or anything under `.ai/specs/` (PRDs and acceptance checks). Healing fixes code, not the definition of correct.
+- DO NOT delete, skip (`xfail`, `.skip`, `-k` filters) or weaken tests, lower coverage thresholds, add `# noqa` / `eslint-disable` / `type: ignore` to silence a real problem, or mock the thing under test.
+- DO NOT silence the design gate with a `design:allow` comment, or by adding a token for a one-off value, or by editing `.ai/design/tokens.json` or a generated tokens file by hand. Use the tokens that exist; if the screen needs a value that is not there, STOP and say so.
+- DO NOT edit anything in `.ai/api/` (the imported API documentation) to make a check pass, and do not call an operation the documentation does not have. If the documentation and the code disagree, the documentation wins: fix the code, or STOP and say the documentation looks wrong.
+- If you believe the spec itself is wrong, STOP and say so in your final message instead of changing it.
+
+## Final message
+State: root cause, files changed, and which acceptance criteria (AC-xxx) your change affects.

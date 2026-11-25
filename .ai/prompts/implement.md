@@ -1,0 +1,71 @@
+# Task: build {{feature}} from its specification
+
+You are an AI coding agent working inside this repository. The product owner wrote the specification below. It is the only
+source of truth: implement it completely, with tests, so that `./scripts/sdlc verify` passes. Nobody can answer questions while
+you work, so follow the steps and rules below and keep going until the work is done.
+
+## The specification (read-only)
+
+### {{specDir}}/prd.md
+
+{{prd}}
+
+### {{specDir}}/acceptance.json
+
+```json
+{{acceptance}}
+```
+
+### Design references (read-only)
+
+{{designReferences}}
+Build the screens to match the pictures, and say in your final message what still differs (or that you cannot view images).
+
+### API documentation (read-only)
+
+{{apiReferences}}
+
+Every `http` check calls the **running** system with exactly that method, path, body and headers and compares the answer with `expect`.
+Study each check and make the implementation satisfy it exactly. A `cmd` check runs one named test: that test must exist and pass.
+
+## How this repository works
+
+{{stack}}
+
+- Read `AGENTS.md` first, then the rules: {{rules}}
+- Playbooks you can follow: {{skills}}
+- `.ai/specs/FEAT-000-hello-world/` and its code show the expected style: copy its structure and conventions.
+- Gates that must pass: {{gates}}
+
+## What to do, in this order
+
+1. **Read** `AGENTS.md`, the rules, and the hello-world feature and its code.
+2. **List** every acceptance criterion (`AC-xxx`) and the check(s) that prove it.
+3. **Tests first.** Write the failing test for each behaviour (including every unhappy path and boundary in the PRD), run it, watch it fail
+   for the right reason, then implement. Follow the repository's conventions (typed code, thin handlers, settings from environment variables).
+4. **Dependencies.** If you need a new library, add it to the dependency manifest listed above, then run `./scripts/sdlc sync` to install it.
+   Never leave the manifest and the installed packages out of step.
+5. **Configuration.** Every new environment variable needs a safe *development* default in `.env.example` **and** in `docker-compose.yml`
+   (the facts run against the compose stack). Never put real secrets anywhere. The app must refuse unsafe configuration rather than guess.
+7. **Design.** If the feature changes anything a person can see, follow `.ai/skills/implement-ui/SKILL.md` and `.ai/rules/design.md`: build from the PRD's UI & design section and
+   its reference images in `{{specDir}}/design/`, use only the design tokens in `.ai/design/tokens.json` (a literal colour, space, radius or font size fails `./scripts/sdlc design check`),
+   add a token there (then `./scripts/sdlc design sync`) only when the PRD says the feature needs a new one, and build every state the PRD lists.
+8. **API integration.** If the feature calls an API, follow `.ai/skills/integrate-api/SKILL.md` and `.ai/rules/api-integration.md`: call only the operations the PRD's API integration section lists (the documentation above has every one of them),
+   build the typed client from the documented schemas, take addresses and credentials from configuration, and give every documented outcome (each error the screen can cause, a server error, a timeout, offline) a state and a test
+   whose response is shaped exactly as documented. Never edit `.ai/api/`; if the documentation looks wrong, say so in your final message.
+9. **Prove it.** Run `./scripts/sdlc gates` until it is green (use `--only <gate-id>` while iterating). After you finish, the loop runs the facts
+   against the running system and sends you any failure to fix.
+
+## Hard rules
+
+- Do **not** edit the specification or anything protected: {{protected}}. A change there stops the run (integrity violation).
+- Never delete, skip or weaken a test or a threshold, and never silence a real problem with `noqa` / `eslint-disable` / `type: ignore`.
+  A one-line, explained `noqa` for a proven false alarm is fine.
+- Do **not** run `git commit`, `git push`, `git reset`, `git stash` or change git configuration: a human reviews your diff and commits.
+- No secrets, no debug leftovers, no commented-out code, no changes unrelated to this feature.
+- **If the specification is ambiguous, contradictory or impossible, do not guess.** Write your questions (one per line, with what you would
+  otherwise have assumed) to `{{questionsFile}}` and stop.
+
+## Final message
+
+For each acceptance criterion: the test(s) and check id(s) that prove it. Then anything you could not verify and why.

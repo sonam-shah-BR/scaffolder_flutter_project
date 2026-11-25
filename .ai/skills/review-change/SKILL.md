@@ -1,0 +1,20 @@
+---
+name: review-change
+description: Self-review a change against the spec, tests, contract, security and operability before opening a PR. Use right before declaring work complete.
+---
+
+# Review your own change
+
+Run `git diff main...HEAD` and answer each question with evidence.
+
+1. **Spec**: does every AC of the feature have a passing check in the latest report? Anything built that no AC asks for? Remove it.
+2. **Tests**: new behaviour covered including error paths? Do the tests fail when the code is broken?
+3. **Views**: every state of each changed view (loading, empty, error, success) shown and tested? Labels, focus and contrast still fine?
+   Design (`.ai/rules/design.md`): does each state match its reference image in the PRD's `design/` folder? Any value that is not a token (`design:allow` in the diff)? Any token added to `.ai/design/tokens.json`, and does the PRD's UI & design section list it?
+4. **Security** (`.ai/rules/security.md`): input validated at the boundary? Any secret, token, personal data in code/logs/tests? Auth checked server-side?
+5. **Operability**: new env vars in `.env.example` and compose? Health/readiness still honest? Logs useful and free of personal data?
+6. **Hygiene**: no dead code, debug prints, commented-out code, unrelated edits; Conventional Commit messages.
+7. **Machinery untouched**: `git diff --stat` shows no change to `.ai/sdlc.json`, `scripts/sdlc*`, `.github/workflows/` unless a human asked for it.
+8. **Proof**: `./scripts/sdlc verify` exits 0 on the final commit.
+
+Write the PR description: feature id, what/why, report summary, risks, rollout notes.

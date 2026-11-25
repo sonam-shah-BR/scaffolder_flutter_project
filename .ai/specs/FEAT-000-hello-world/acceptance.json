@@ -1,0 +1,41 @@
+{
+  "feature": "FEAT-000",
+  "checks": [
+    {
+      "id": "CHK-001",
+      "name": "The first screen greets the world",
+      "covers": ["AC-001"],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/hello_page_test.dart --plain-name \"AC-001\"",
+      "env": { "FLUTTER_SUPPRESS_ANALYTICS": "true" },
+      "stdoutContains": ["All tests passed!"],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-002",
+      "name": "Typing a name greets that name",
+      "covers": ["AC-002"],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/hello_page_test.dart --plain-name \"AC-002\"",
+      "env": { "FLUTTER_SUPPRESS_ANALYTICS": "true" },
+      "stdoutContains": ["All tests passed!"],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-003",
+      "name": "An over-long name is ignored",
+      "covers": ["AC-003"],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/hello_page_test.dart --plain-name \"AC-003\"",
+      "env": { "FLUTTER_SUPPRESS_ANALYTICS": "true" },
+      "stdoutContains": ["All tests passed!"],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    }
+  ]
+}

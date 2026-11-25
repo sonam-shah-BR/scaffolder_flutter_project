@@ -1,0 +1,5630 @@
+#!/usr/bin/env python3
+"""
+sdlc: the verification loop for this repository (PRD -> Code -> Test -> Deploy).
+
+Standard library only (Python 3.9+). Configured by .ai/sdlc.json; see .ai/README.md.
+
+  setup     install dependencies for every component
+  doctor    check the toolchain this repo needs
+  gates     run verification gates (lint, types, unit, build, contract, security)
+  facts     check PRD acceptance criteria against the RUNNING system
+  verify    gates + facts, one pass, no agent (this is what CI runs)
+  loop      verify -> heal -> verify ... until green, stuck, or out of budget
+  spec      draft prd.md + acceptance.json from a requirements document (PDF, DOCX, Markdown, text) with your agent
+  implement turn a finished spec (prd.md + acceptance.json) into verified code with your agent
+  agent     see which AI agents are installed and choose one (command-line agents, the Claude desktop app, a desktop app you drive, or your own)
+  feature   drive one feature through PRD -> Code -> Test (-> Deploy)
+  sync      install dependencies, only if the manifests changed since the last install
+  onboard   adopted projects: an agent drafts a map of the repository and its conventions; the tool checks every path and command it cites
+  baseline  adopted projects: record which gates pass today (--tighten locks in gates that now pass)
+  new       create an empty feature spec from the template, by NAME (new user-login); for a document use `spec`
+  deploy    deploy an image tag to an environment, then verify facts there
+  secrets   scan the working tree for committed secrets
+  design    check (or `design sync`: regenerate) the files built from the design tokens in .ai/design/tokens.json; `design import` brings in a design (PDF, image, Figma link)
+  api       check (or `api import|list|show|sync`) the API documentation the screens integrate against: an OpenAPI/Swagger file, a Postman collection, a link or a guide
+  up|down   start/stop the runtime used by facts
+  report    print the latest evidence report
+
+Exit codes: 0 ok | 1 verification failed | 2 needs a human | 3 no progress | 4 integrity violation
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / ".ai" / "sdlc.json"
+EVIDENCE = ROOT / ".ai" / "evidence"
+AGENT_LOCAL = ROOT / ".ai" / "agent.local.json"  # this person's own choice of agent; not in git
+HANDOFF = "handoff:"  # an agent "command" such as handoff:cursor: a desktop app the person drives, not a program this tool runs
+CLAUDE_DESKTOP = "{claude_desktop}"  # stands for the Claude Code that the Claude desktop app keeps for its Code tab
+
+EXIT_OK, EXIT_FAIL, EXIT_HUMAN, EXIT_STUCK, EXIT_INTEGRITY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+
+EXAMPLE_FEATURE = "FEAT-000"  # the worked example: its code ships with the project, so there is nothing to implement
+
+IS_WINDOWS = os.name == "nt"
+
+
+def _prepare_console() -> None:
+    """Windows: print UTF-8 (the legacy code page cannot encode the symbols this tool prints)
+    and switch a real console to virtual-terminal mode so colour codes render."""
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if sys.stdout.isatty():
+        os.system("")  # noqa: S605 (the empty command is the documented way to enable VT mode)
+
+
+_prepare_console()
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def ok(t: str) -> str:
+    return c(t, "32")
+
+
+def bad(t: str) -> str:
+    return c(t, "31")
+
+
+def warn(t: str) -> str:
+    return c(t, "33")
+
+
+def dim(t: str) -> str:
+    return c(t, "2")
+
+
+def say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def die(msg: str, code: int = EXIT_USAGE) -> "None":
+    print(bad(f"error: {msg}"), file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        die(f"{CONFIG_PATH.relative_to(ROOT)} not found")
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI.sub("", s)
+
+
+def tail_lines(path: Path, n: int = 80) -> str:
+    try:
+        lines = strip_ansi(path.read_text(encoding="utf-8", errors="replace")).splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
+def rel(p: Path) -> str:
+    """Path relative to the repository, always with forward slashes (the config and git use them on every OS)."""
+    try:
+        return p.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def describe_platform() -> str:
+    name = {"Darwin": "macOS"}.get(platform.system(), platform.system())
+    if name == "Linux" and "microsoft" in platform.release().lower():
+        name = "Linux (WSL)"
+    return f"{name} {platform.release()}"
+
+
+def quote_arg(arg: str) -> str:
+    """Quote one argument for the shell run_shell uses: sh on macOS/Linux, cmd.exe on Windows."""
+    return subprocess.list2cmdline([arg]) if IS_WINDOWS else shlex.quote(arg)
+
+
+def command_program(command: str) -> str:
+    """The program a shell command starts with, quotes removed."""
+    return shlex.split(command, posix=not IS_WINDOWS)[0].strip('"')
+
+
+def adapt_command(command: str) -> str:
+    """Commands are written for `python3`. Run them with the interpreter that runs this tool: Windows
+    has no reliable `python3` (usually the Microsoft Store stub), and elsewhere it is the same interpreter."""
+    return re.sub(r"^python3(?=\s)", lambda _m: quote_arg(sys.executable), command)
+
+
+# --------------------------------------------------------------------------- python interpreter
+
+
+def parse_version(text: str) -> tuple:
+    major, minor = (text.split(".") + ["0"])[:2]
+    return int(major), int(minor)
+
+
+def python_version(path: str) -> tuple | None:
+    """(major, minor) an interpreter reports, or None if it cannot be run."""
+    try:
+        out = subprocess.run(
+            [path, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        return parse_version(out.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def windows_launcher_pythons(want: tuple) -> list:
+    """Interpreters the Windows `py` launcher knows (python.org installs register there, not as `python3.12`)."""
+    if not (IS_WINDOWS and shutil.which("py")):
+        return []
+    found = []
+    for minor in range(want[1], want[1] + 5):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(
+                ["py", f"-{want[0]}.{minor}", "-c", "import sys; print(sys.executable)"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                found.append(out.stdout.strip())
+    return found
+
+
+def find_python(minimum: str) -> tuple:
+    """Find an interpreter >= `minimum`. Returns (path, version), or (None, newest version found)."""
+    want = parse_version(minimum)
+    explicit = os.environ.get("SDLC_PYTHON")
+    if explicit:  # an explicit choice is never silently replaced by another interpreter
+        path = shutil.which(explicit)
+        ver = python_version(path) if path else None
+        return (path, ver) if ver and ver >= want else (None, ver)
+    # the exact configured version first, then newer ones, then the interpreter running this tool, then
+    # whatever `python3` / `python` is (on Windows `python3` is often only the Microsoft Store stub, which
+    # cannot run and is skipped below)
+    paths = [shutil.which(f"python{want[0]}.{m}") for m in range(want[1], want[1] + 5)]
+    paths += windows_launcher_pythons(want)
+    paths += [sys.executable] + [shutil.which(name) for name in ("python3", "python")]
+    newest, seen = None, set()
+    for path in paths:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        ver = python_version(path)
+        if ver is None:
+            continue
+        newest = ver if newest is None else max(newest, ver)
+        if ver >= want:
+            return path, ver
+    return None, newest
+
+
+def install_hints(minimum: str) -> list:
+    """How to get a suitable Python, the line for this operating system first."""
+    by_os = {
+        "macos": f"  macOS (Homebrew):  brew install python@{minimum}",
+        "windows": f"  Windows (winget):  winget install -e --id Python.Python.{minimum}",
+        "linux": f"  Ubuntu/Debian:     sudo apt install python{minimum} python{minimum}-venv   (not found? use uv)",
+    }
+    mine = "windows" if IS_WINDOWS else ("macos" if sys.platform == "darwin" else "linux")
+    lines = [by_os.pop(mine), *by_os.values()]
+    lines += [
+        f"  uv (any OS):       uv python install {minimum}",
+        f"  pyenv:             pyenv install {minimum} && pyenv local {minimum}",
+        "  other:             https://www.python.org/downloads/",
+    ]
+    if IS_WINDOWS:
+        lines.append("Already installed somewhere unusual?  $env:SDLC_PYTHON='C:\\path\\to\\python.exe'; .\\scripts\\sdlc.cmd setup   (PowerShell)")
+    else:
+        lines.append("Already installed somewhere unusual?  SDLC_PYTHON=/path/to/python ./scripts/sdlc setup")
+    return lines
+
+
+def offer_python_install(minimum: str) -> str | None:
+    """Offer to install a suitable Python with uv or Homebrew. Runs only with explicit consent:
+    a typed 'y' at the prompt, or SDLC_INSTALL_PYTHON=yes. Returns the interpreter path or None."""
+    if shutil.which("uv"):
+        name, command = "uv", ["uv", "python", "install", minimum]
+    elif shutil.which("brew"):
+        name, command = "Homebrew", ["brew", "install", f"python@{minimum}"]
+    elif IS_WINDOWS and shutil.which("winget"):
+        name = "winget"
+        command = ["winget", "install", "-e", "--id", f"Python.Python.{minimum}",
+                   "--accept-package-agreements", "--accept-source-agreements"]
+    else:
+        return None
+    consent = os.environ.get("SDLC_INSTALL_PYTHON", "").lower() in ("1", "yes", "true")
+    if not consent:
+        if not sys.stdin.isatty():
+            return None
+        try:
+            answer = input(f"Install Python {minimum} now with {name}  ({' '.join(command)})? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        consent = answer.strip().lower() in ("y", "yes")
+    if not consent:
+        return None
+    if subprocess.call(command) != 0:
+        say(bad(f"{name} could not install Python {minimum}"))
+        return None
+    if name == "uv":
+        found = subprocess.run(["uv", "python", "find", minimum], capture_output=True, encoding="utf-8", errors="replace")
+        return found.stdout.strip() or None if found.returncode == 0 else None
+    return find_python(minimum)[0]
+
+
+def resolve_python(minimum: str, what: str, *, interactive: bool) -> str | None:
+    """A suitable interpreter, or None after explaining exactly what to do about it."""
+    path, ver = find_python(minimum)
+    if path:
+        return path
+    shown = f"{ver[0]}.{ver[1]}" if ver else "none"
+    explicit = os.environ.get("SDLC_PYTHON")
+    if explicit:
+        say(bad(f"SDLC_PYTHON={explicit} is Python {shown} (or not runnable), but {what} needs Python >= {minimum}."))
+        say("Point SDLC_PYTHON at a newer interpreter, or unset it so setup can search for one.")
+        return None
+    say(bad(f"{what} needs Python >= {minimum}, but the newest Python found is {shown}."))
+    if interactive:
+        installed = offer_python_install(minimum)
+        if installed and (v := python_version(installed)) and v >= parse_version(minimum):
+            return installed
+    say(f"Install Python {minimum}, then run ./scripts/sdlc setup again:")
+    for line in install_hints(minimum):
+        say(line)
+    return None
+
+
+# --------------------------------------------------------------------------- processes
+
+
+def venv_alternatives(path: str) -> list:
+    """A virtual environment keeps its executables in .venv/bin on macOS and Linux and in .venv/Scripts on Windows.
+    A spec (written by a person or an agent on one OS) that names one is also run where only the other exists."""
+    posix = path.replace("\\", "/").rstrip("/")
+    for here, there in ((".venv/bin", ".venv/Scripts"), (".venv/Scripts", ".venv/bin")):
+        if posix.endswith(here):
+            return [path, posix[: -len(here)] + there]
+    return [path]
+
+
+def build_env(extra: dict | None = None, path_prepend: list | None = None) -> dict:
+    env = os.environ.copy()
+    env.update({k: str(v) for k, v in (extra or {}).items()})
+    dirs = [str(ROOT / q) for p in (path_prepend or []) for q in venv_alternatives(p) if (ROOT / q).is_dir()]
+    if dirs:
+        env["PATH"] = os.pathsep.join(dirs + [env.get("PATH", "")])
+    if IS_WINDOWS:
+        env.setdefault("PYTHONUTF8", "1")  # Python tools in child processes read and write UTF-8, not the legacy code page
+    return env
+
+
+def venv_python(name: str = ".venv") -> str:
+    """The interpreter inside a virtual environment folder, relative to the component directory."""
+    return rf"{name}\Scripts\python.exe" if IS_WINDOWS else f"{name}/bin/python"
+
+
+VENV_PYTHON = venv_python()
+
+# POSIX: each child gets its own session, so the shell AND the server it starts can be signalled together.
+GROUP_KWARGS: dict = {} if IS_WINDOWS else {"start_new_session": True}
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """Stop a process and everything it started (a shell command is a tree: shell -> server)."""
+    if IS_WINDOWS:
+        # /T ends the whole tree (cmd.exe -> uvicorn / node), /F forces it; killing only cmd.exe would leave the server holding its port
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=30)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        with contextlib.suppress(subprocess.TimeoutExpired):  # already gone
+            proc.wait(timeout=5)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    # Wait for the WHOLE group, not just the shell: the shell exits at once while the server it started is still
+    # shutting down gracefully and holding its port. Reaping the shell (poll) keeps it from lingering as a zombie,
+    # which would keep the group alive.
+    def group_exists() -> bool:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)  # signal 0 only asks: does any process of the group still exist?
+        except (ProcessLookupError, PermissionError, OSError):
+            return False
+        return True
+
+    deadline = time.time() + 5
+    while group_exists() and time.time() < deadline:
+        time.sleep(0.1)
+    if group_exists():  # ignored SIGTERM
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        deadline = time.time() + 3
+        while group_exists() and time.time() < deadline:
+            time.sleep(0.1)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def run_shell(cmd: str, cwd: Path, log: Path, *, env: dict, timeout: int, stdin_text: str | None = None) -> int:
+    """Run a shell command, streaming combined output to `log`. Returns exit code (124 = timeout)."""
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(f"$ {cmd}    (cwd={rel(cwd) or '.'})\n\n")
+        fh.flush()
+        if IS_WINDOWS:
+            env = {"PYTHONUTF8": "1", **env}
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            **GROUP_KWARGS,
+        )
+        try:
+            proc.communicate(input=stdin_text.encode() if stdin_text is not None else None, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            fh.write(f"\n[sdlc] TIMEOUT after {timeout}s\n")
+            return 124
+        return proc.returncode
+
+
+# --------------------------------------------------------------------------- evidence
+
+
+class Run:
+    """One verification pass: logs + results.json + report.md under .ai/evidence/<id>/."""
+
+    def __init__(self, label: str = "") -> None:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        base = f"{stamp}-{label}" if label else stamp
+        self.id, n = base, 1
+        while (EVIDENCE / self.id).exists():
+            n += 1
+            self.id = f"{base}-{n}"
+        self.dir = EVIDENCE / self.id
+        self.logs = self.dir / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.started = time.time()
+        self.items: list = []
+        self.notes: list = []
+        self.label = label
+
+    def add(self, item: dict) -> dict:
+        self.items.append(item)
+        return item
+
+    def required_failures(self) -> list:
+        return [i for i in self.items if i["status"] == "fail" and i.get("required", True)]
+
+    def passed(self, strict_skips: bool = False) -> bool:
+        if self.required_failures():
+            return False
+        return not (strict_skips and any(i["status"] == "skip" and not i.get("notApplicable") for i in self.items))
+
+    def finish(self, cfg: dict, specs: list | None = None) -> None:
+        data = {
+            "id": self.id,
+            "label": self.label,
+            "finished": datetime.datetime.now().isoformat(timespec="seconds"),
+            "seconds": round(time.time() - self.started, 1),
+            "git": git_info(),
+            "passed": self.passed(cfg.get("facts", {}).get("strictSkips", False)),
+            "items": self.items,
+            "notes": self.notes,
+        }
+        (self.dir / "results.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+        (self.dir / "report.md").write_text(render_report(data, specs or []), encoding="utf-8")
+        latest = EVIDENCE / "latest"
+        if latest.is_symlink() or latest.is_file():
+            latest.unlink()
+        elif latest.is_dir():
+            shutil.rmtree(latest)
+        shutil.copytree(self.dir, latest)
+
+
+def git(*args: str) -> str:
+    try:
+        out = subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def git_porcelain(*extra: str) -> list:
+    """`git status --porcelain` lines exactly as git prints them. (`git()` strips its output, which would eat the leading space of the
+    first line: " M file" is a modified file, and its path would be read one character off.)"""
+    try:
+        out = subprocess.run(["git", "status", "--porcelain", *extra], cwd=str(ROOT), capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        return [ln for ln in out.stdout.splitlines() if ln.strip()] if out.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def git_info() -> dict:
+    return {"sha": git("rev-parse", "--short", "HEAD"), "dirty": bool(git("status", "--porcelain"))}
+
+
+def render_report(data: dict, specs: list) -> str:
+    icon = {"pass": "PASS", "fail": "FAIL", "warn": "WARN", "skip": "SKIP"}
+    items = data["items"]
+    verdict = "PASSED" if data["passed"] else "FAILED"
+    lines = [
+        f"# Verification report: {verdict}",
+        "",
+        f"- Run: `{data['id']}`  ({data['seconds']}s, finished {data['finished']})",
+        f"- Git: `{data['git'].get('sha') or 'n/a'}`" + (" (uncommitted changes)" if data["git"].get("dirty") else ""),
+        "",
+    ]
+    gate_items = [x for x in items if x["kind"] == "gate"]
+    if gate_items:
+        lines += ["## Gates", "", "| Status | Gate | Stage | Time | Log |", "|---|---|---|---|---|"]
+    for i in gate_items:
+        lines.append(f"| {icon[i['status']]} | `{i['id']}` {i['label']} | {i['stage']} | {i['seconds']}s | `{i.get('log', '')}` |")
+    known = [i for i in gate_items if i.get("known")]
+    if known:
+        lines += ["", "### Known failures (failing before adoption, not regressions)", ""] + [f"- `{i['id']}` {i['label']}" for i in known]
+    improved = [i for i in gate_items if i.get("improved")]
+    if improved:
+        lines += ["", "### Now passing (failed at adoption)", ""] + [f"- `{i['id']}` {i['label']}" for i in improved]
+    facts = [x for x in items if x["kind"] == "fact"]
+    if facts or specs:
+        lines += ["", "## Facts (acceptance criteria -> checks)", ""]
+        by_id = {f["id"]: f for f in facts}
+        for spec in specs:
+            lines.append(f"### {spec['feature']}")
+            lines += ["", "| AC | Requirement | Checks | Status |", "|---|---|---|---|"]
+            for ac_id, text in spec["acs"].items():
+                cs = [by_id[k] for k in by_id if ac_id in by_id[k].get("covers", []) and by_id[k].get("feature") == spec["feature"]]
+                if not cs:
+                    status = "FAIL (no check)"
+                elif any(x["status"] == "fail" for x in cs):
+                    status = "FAIL"
+                elif all(x["status"] == "skip" for x in cs):
+                    status = "SKIP"
+                else:
+                    status = "PASS"
+                names = ", ".join(f"`{x['id'].split(':')[-1]}`" for x in cs) or "-"
+                lines.append(f"| {ac_id} | {text[:110].replace('|', '/')} | {names} | {status} |")
+            lines.append("")
+        lines += ["### Check results", "", "| Status | Check | Detail |", "|---|---|---|"]
+        for f in facts:
+            lines.append(f"| {icon[f['status']]} | `{f['id']}` {f['label']} | {str(f.get('detail', ''))[:160].replace('|', '/')} |")
+    bad_items = [i for i in items if i["status"] == "fail"]
+    if bad_items:
+        lines += ["", "## Failures", ""]
+        for i in bad_items:
+            lines += [f"### `{i['id']}` {i['label']}", ""]
+            if i.get("detail"):
+                lines += [str(i["detail"]), ""]
+            if i.get("tail"):
+                lines += ["```text", i["tail"], "```", ""]
+    if data["notes"]:
+        lines += ["", "## Notes", ""] + [f"- {n}" for n in data["notes"]]
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- gates
+
+
+def ratchet_config(cfg: dict) -> dict | None:
+    """Adopted projects (existing code) are judged by a baseline: what passed on adoption day may not fail. None = strict."""
+    r = cfg.get("ratchet") or {}
+    return r if r.get("enabled") else None
+
+
+def load_baseline(cfg: dict) -> dict | None:
+    r = ratchet_config(cfg)
+    if not r:
+        return None
+    try:
+        data = json.loads((ROOT / r["baseline"]).read_text(encoding="utf-8"))
+        return data if isinstance(data.get("gates"), dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def run_gate(gate: dict, run: Run, baseline: dict | None = None) -> dict:
+    log = run.logs / f"{gate['id']}.log"
+    env = build_env(gate.get("env"), gate.get("pathPrepend"))
+    t0 = time.time()
+    code = run_shell(adapt_command(gate["cmd"]), ROOT / gate["cwd"], log, env=env, timeout=gate.get("timeoutSeconds", 600))
+    status = "pass" if code == 0 else ("fail" if gate.get("required", True) else "warn")
+    was = (baseline or {}).get("gates", {}).get(gate["id"])
+    known_red = was is not None and not was.get("passed", False)
+    if known_red and status == "fail":
+        status = "warn"  # failing before adoption: reported, never blocking, and it may not be made worse by pretending it is fine
+    item = {
+        "kind": "gate",
+        "id": gate["id"],
+        "label": gate["label"],
+        "stage": gate["stage"],
+        "required": gate.get("required", True),
+        "status": status,
+        "exitCode": code,
+        "seconds": round(time.time() - t0, 1),
+        "log": rel(log),
+        "cmd": gate["cmd"],
+    }
+    if known_red and code != 0:
+        item["known"] = True
+        item["detail"] = "known: already failing when this project was adopted (baseline), not a regression"
+    if known_red and code == 0:
+        item["improved"] = True
+    if status != "pass":
+        item["tail"] = tail_lines(log)
+    return run.add(item)
+
+
+def show(item: dict) -> None:
+    mark = {"pass": ok("  PASS"), "fail": bad("  FAIL"), "warn": warn("  WARN"), "skip": dim("  SKIP")}[item["status"]]
+    extra = dim(f" ({item['seconds']}s)") if "seconds" in item else ""
+    detail = ""
+    if item["status"] in ("fail", "skip", "warn") and item.get("detail"):
+        detail = dim(f"  {str(item['detail']).splitlines()[0][:110]}")
+    say(f"{mark}  {item['id']}  {item['label']}{extra}{detail}")
+
+
+# --------------------------------------------------------------------------- runtime
+
+
+class RuntimeFailed(Exception):
+    pass
+
+
+def http_ok(url: str, timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 (local health probe)
+            return 200 <= r.status < 400
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+class Runtime:
+    """Starts the system under test (docker compose or local processes) and tears it down."""
+
+    def __init__(self, cfg: dict, mode: str, run: Run) -> None:
+        self.cfg, self.mode, self.run = cfg, mode, run
+        self.procs: list = []
+        rt = cfg["runtime"]
+        self.provides = set(rt["docker"]["provides"] if mode == "docker" else rt["local"]["provides"])
+
+    def __enter__(self) -> "Runtime":
+        try:
+            if self.mode == "docker":
+                self._up_docker()
+            elif self.mode == "local":
+                self._up_local()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def _up_docker(self) -> None:
+        if not shutil.which("docker"):
+            raise RuntimeFailed("docker is not installed (set sdlc.runtime to 'local' or 'none' to proceed without it)")
+        spec = self.cfg["runtime"]["docker"]
+        log = self.run.logs / "runtime-up.log"
+        say(dim("  starting docker compose stack (build + wait for healthy)..."))
+        code = run_shell(spec["up"], ROOT, log, env=os.environ.copy(), timeout=1500)
+        if code != 0:
+            self._save_logs()
+            raise RuntimeFailed(f"`{spec['up']}` failed (exit {code})\n{tail_lines(log, 40)}")
+
+    def _up_local(self) -> None:
+        for svc in self.cfg["runtime"]["local"]["services"]:
+            if http_ok(svc["healthUrl"]):
+                raise RuntimeFailed(
+                    f"{svc['healthUrl']} already responds: stop whatever uses that port first, "
+                    "otherwise the facts would be checked against the wrong process"
+                )
+            log = self.run.logs / f"runtime-{svc['name']}.log"
+            fh = open(log, "w", encoding="utf-8")
+            say(dim(f"  starting {svc['name']}: {svc['cmd']}"))
+            proc = subprocess.Popen(
+                svc["cmd"], shell=True, cwd=str(ROOT / svc["cwd"]),
+                env=build_env(svc.get("env"), svc.get("pathPrepend")),
+                stdout=fh, stderr=subprocess.STDOUT, **GROUP_KWARGS,
+            )
+            self.procs.append((svc["name"], proc, fh))
+            deadline = time.time() + svc.get("startTimeoutSeconds", 60)
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeFailed(f"{svc['name']} exited early (code {proc.returncode})\n{tail_lines(log, 40)}")
+                if http_ok(svc["healthUrl"]):
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeFailed(f"{svc['name']} did not become healthy at {svc['healthUrl']}\n{tail_lines(log, 40)}")
+
+    def _save_logs(self) -> None:
+        spec = self.cfg["runtime"]["docker"]
+        run_shell(spec["logs"], ROOT, self.run.logs / "runtime-compose.log", env=os.environ.copy(), timeout=120)
+
+    def __exit__(self, *exc) -> None:
+        if self.mode == "docker" and shutil.which("docker"):
+            self._save_logs()
+            run_shell(self.cfg["runtime"]["docker"]["down"], ROOT, self.run.logs / "runtime-down.log", env=os.environ.copy(), timeout=300)
+        for _name, proc, fh in reversed(self.procs):
+            kill_group(proc)
+            fh.close()
+        self.procs = []
+
+
+# --------------------------------------------------------------------------- facts
+
+
+AC_LINE = re.compile(r"^\s*[-*]\s+\*\*(AC-\d+)\*\*\s*(.*)$", re.M)
+UI_SECTION = re.compile(r"^#{2,3}[ \t]+(?:[0-9]+\.[ \t]*)?UI[ \t]*(?:&|and)[ \t]*design\b", re.I | re.M)
+
+
+def load_specs(cfg: dict) -> list:
+    specs_dir = ROOT / cfg["facts"]["specsDir"]
+    specs = []
+    for d in sorted(p for p in specs_dir.iterdir() if p.is_dir() and not p.name.startswith("_")) if specs_dir.is_dir() else []:
+        spec = {"feature": d.name.split("-", 2)[0] + "-" + d.name.split("-", 2)[1] if d.name.startswith("FEAT-") else d.name,
+                "dir": d, "acs": {}, "checks": [], "errors": []}
+        prd, acc = d / "prd.md", d / "acceptance.json"
+        if prd.exists():
+            spec["acs"] = {m.group(1): m.group(2).strip() for m in AC_LINE.finditer(prd.read_text(encoding="utf-8"))}
+            if "TODO(prd)" in prd.read_text(encoding="utf-8"):
+                spec["errors"].append("prd.md still contains TODO(prd) placeholders: the PRD is not finished")
+            if (cfg.get("design") or {}).get("enforce") and not UI_SECTION.search(prd.read_text(encoding="utf-8")):
+                spec["errors"].append("prd.md has no 'UI & design' section: add it (write 'No UI change.' under it when the feature has no screen)")
+            if (cfg.get("api") or {}).get("enforce"):
+                spec["errors"] += api_prd_problems(cfg, prd.read_text(encoding="utf-8"))
+        else:
+            spec["errors"].append("prd.md is missing")
+        if acc.exists():
+            try:
+                data = json.loads(acc.read_text(encoding="utf-8"))
+                spec["checks"] = data.get("checks", [])
+                if data.get("feature") and data["feature"] != spec["feature"]:
+                    spec["errors"].append(f"acceptance.json feature '{data['feature']}' != folder '{spec['feature']}'")
+            except json.JSONDecodeError as e:
+                spec["errors"].append(f"acceptance.json is not valid JSON: {e}")
+        else:
+            spec["errors"].append("acceptance.json is missing")
+        specs.append(spec)
+    return specs
+
+
+def traceability(spec: dict, targets: set | None = None) -> tuple:
+    """Every acceptance criterion needs at least one check; every check must point at a real criterion."""
+    errors = list(spec["errors"])
+    if not spec["acs"] and not errors:
+        errors.append("prd.md defines no acceptance criteria (lines like '- **AC-001** Given ... When ... Then ...')")
+    covered, seen = set(), set()
+    for chk in spec["checks"]:
+        cid = chk.get("id", "?")
+        if cid in seen:
+            errors.append(f"duplicate check id {cid}")
+        seen.add(cid)
+        if not chk.get("covers"):
+            errors.append(f"check {cid} covers no acceptance criterion")
+        for ac in chk.get("covers", []):
+            if ac not in spec["acs"]:
+                errors.append(f"check {cid} covers unknown criterion {ac}")
+            covered.add(ac)
+        if chk.get("type") not in ("http", "cmd", "file"):
+            errors.append(f"check {cid} has unknown type {chk.get('type')!r}")
+        if chk.get("type") == "http" and targets is not None and chk.get("target") not in targets:
+            errors.append(f"check {cid} calls target {chk.get('target')!r}, which does not exist (available: {', '.join(sorted(targets)) or 'none'})")
+    for ac in spec["acs"]:
+        if ac not in covered:
+            errors.append(f"{ac} has no check: an unverified requirement is not done")
+    return (not errors), errors
+
+
+def match(expected, actual, path: str = "$") -> list:
+    """Subset match. Strings may be matchers: $exists, $re:<regex>, $type:<string|number|boolean|array|object|null>."""
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return [f"{path}: expected an object, got {type(actual).__name__}"]
+        out: list = []
+        for k, v in expected.items():
+            if k not in actual:
+                out.append(f"{path}.{k}: missing")
+            else:
+                out += match(v, actual[k], f"{path}.{k}")
+        return out
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            return [f"{path}: expected a list of {len(expected)} items, got {actual!r}"]
+        out = []
+        for i, (e, a) in enumerate(zip(expected, actual)):
+            out += match(e, a, f"{path}[{i}]")
+        return out
+    if isinstance(expected, str) and expected.startswith("$"):
+        if expected == "$exists":
+            return []
+        if expected.startswith("$re:"):
+            return [] if re.search(expected[4:], str(actual)) else [f"{path}: {actual!r} does not match /{expected[4:]}/"]
+        if expected.startswith("$type:"):
+            names = {"string": str, "number": (int, float), "boolean": bool, "array": list, "object": dict, "null": type(None)}
+            want = expected[6:]
+            good = isinstance(actual, names.get(want, object)) and not (want == "number" and isinstance(actual, bool))
+            return [] if good else [f"{path}: expected type {want}, got {type(actual).__name__}"]
+    return [] if expected == actual else [f"{path}: expected {expected!r}, got {actual!r}"]
+
+
+def check_http(chk: dict, base: str) -> tuple:
+    url = base.rstrip("/") + chk.get("path", "/")
+    headers = dict(chk.get("headers", {}))
+    data = None
+    if "body" in chk:
+        data = json.dumps(chk["body"]).encode()
+        headers.setdefault("Content-Type", "application/json")
+    attempts, last_err = int(chk.get("retries", 4)), ""
+    for attempt in range(attempts):
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, data=data, method=chk.get("method", "GET"), headers=headers)
+            try:
+                resp = urllib.request.urlopen(req, timeout=chk.get("timeoutSeconds", 10))  # noqa: S310
+                status, body, hdrs = resp.status, resp.read(), resp.headers
+            except urllib.error.HTTPError as e:
+                status, body, hdrs = e.code, e.read(), e.headers
+        except (urllib.error.URLError, OSError) as e:  # connection problems are retried; assertion failures are not
+            last_err = str(getattr(e, "reason", e))
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        ms = (time.time() - t0) * 1000
+        text = body.decode("utf-8", errors="replace")
+        exp, problems = chk.get("expect", {"status": 200}), []
+        want = exp.get("status", 200)
+        if status not in (want if isinstance(want, list) else [want]):
+            problems.append(f"status {status}, expected {want}")
+        if "json" in exp:
+            try:
+                problems += match(exp["json"], json.loads(text))
+            except json.JSONDecodeError:
+                problems.append(f"body is not JSON: {text[:80]!r}")
+        for needle in ([exp["bodyContains"]] if isinstance(exp.get("bodyContains"), str) else exp.get("bodyContains", [])):
+            if needle not in text:
+                problems.append(f"body does not contain {needle!r}")
+        for k, v in exp.get("headers", {}).items():
+            problems += match(v, hdrs.get(k), f"header[{k}]") if hdrs.get(k) is not None else [f"header[{k}] missing"]
+        if "maxMs" in exp and ms > exp["maxMs"]:
+            problems.append(f"took {ms:.0f}ms, budget {exp['maxMs']}ms")
+        return (not problems), (f"{chk.get('method', 'GET')} {url} -> {status} in {ms:.0f}ms" if not problems else "; ".join(problems) + f"  [{url}]")
+    return False, f"could not reach {url}: {last_err}"
+
+
+def check_cmd(chk: dict, run: Run, key: str) -> tuple:
+    log = run.logs / f"fact-{re.sub(r'[^A-Za-z0-9_.-]', '_', key)}.log"
+    code = run_shell(adapt_command(chk["run"]), ROOT / chk.get("cwd", "."), log, env=build_env(chk.get("env"), chk.get("pathPrepend")), timeout=chk.get("timeoutSeconds", 120))
+    out, problems = tail_lines(log, 400), []
+    if code != chk.get("expectExit", 0):
+        problems.append(f"exit {code}, expected {chk.get('expectExit', 0)}")
+    for needle in chk.get("stdoutContains", []):
+        if needle not in out:
+            problems.append(f"output does not contain {needle!r}")
+    return (not problems), ("; ".join(problems) if problems else f"exit {code}")
+
+
+def check_file(chk: dict) -> tuple:
+    p = ROOT / chk["path"]
+    if not chk.get("exists", True):
+        return (not p.exists()), ("absent" if not p.exists() else f"{chk['path']} must not exist")
+    if not p.exists():
+        return False, f"{chk['path']} does not exist"
+    text, problems = p.read_text(encoding="utf-8", errors="replace"), []
+    for needle in chk.get("contains", []):
+        if needle not in text:
+            problems.append(f"does not contain {needle!r}")
+    if "regex" in chk and not re.search(chk["regex"], text, re.M):
+        problems.append(f"does not match /{chk['regex']}/")
+    return (not problems), ("; ".join(problems) if problems else "present")
+
+
+def run_facts(cfg: dict, run: Run, opts: argparse.Namespace) -> list:
+    specs = load_specs(cfg)
+    if opts.feature:
+        specs = [s for s in specs if s["feature"] == opts.feature or s["dir"].name == opts.feature]
+        if not specs:
+            run.add({"kind": "fact", "id": "facts.spec", "label": f"feature {opts.feature} exists", "status": "fail", "required": True,
+                     "detail": f"no folder for {opts.feature} under {cfg['facts']['specsDir']}/"})
+            show(run.items[-1])
+            return specs
+    if not specs and not cfg["facts"].get("requireSpec", True):
+        # an adopted repository has no feature specs on day one; that is not a failure, but it is not a pass either
+        item = run.add({"kind": "fact", "id": "facts.spec", "label": "feature specs", "status": "skip", "required": False, "notApplicable": True,
+                        "detail": f"no feature specs yet under {cfg['facts']['specsDir']}/; start one with ./scripts/sdlc new <slug>"})
+        show(item)
+        return specs
+    if not specs:
+        run.add({"kind": "fact", "id": "facts.spec", "label": "at least one feature spec exists", "status": "fail", "required": True,
+                 "detail": f"no spec folders under {cfg['facts']['specsDir']}/; run ./scripts/sdlc new <slug>"})
+        show(run.items[-1])
+        return specs
+
+    for spec in specs:
+        good, errors = traceability(spec, set(cfg["runtime"]["targets"]))
+        item = run.add({"kind": "fact", "id": f"{spec['feature']}:traceability", "label": f"{spec['feature']} every criterion has a check",
+                        "status": "pass" if good else "fail", "required": True, "feature": spec["feature"], "covers": [],
+                        "detail": "; ".join(errors) if errors else f"{len(spec['acs'])} criteria, {len(spec['checks'])} checks"})
+        if not good:
+            item["tail"] = "\n".join(f"- {e}" for e in errors)
+        show(item)
+
+    runnable = [(s, ch) for s in specs for ch in s["checks"]]
+    mode = opts.runtime or cfg["runtime"]["mode"]
+    base_urls = dict(cfg["runtime"]["targets"])
+    base_urls.update(dict(kv.split("=", 1) for kv in (opts.base_url or [])))
+
+    # Verifying a live environment: only checks that talk to the deployed system make sense there.
+    deployed = bool(opts.no_runtime and opts.base_url)
+
+    def execute(provides: set) -> None:
+        for spec, chk in runnable:
+            key = f"{spec['feature']}:{chk.get('id', '?')}"
+            item = {"kind": "fact", "id": key, "label": chk.get("name", chk.get("id", "")), "required": True, "feature": spec["feature"],
+                    "covers": chk.get("covers", []), "status": "pass", "detail": ""}
+            needs = set(chk.get("needs", []))
+            if chk.get("type") == "http":
+                needs.add(chk.get("target", ""))
+            missing = sorted(n for n in needs if n and n not in provides)
+            t0 = time.time()
+            if deployed and chk.get("type") in ("cmd", "file"):
+                item.update(status="skip", notApplicable=True, detail="build-time check (repository), not applicable to a deployed environment")
+            elif missing:
+                item.update(status="skip", detail=f"needs {', '.join(missing)}, not provided by this runtime ({mode})")
+            elif chk.get("type") == "http":
+                good, detail = check_http(chk, base_urls.get(chk.get("target", ""), ""))
+                item.update(status="pass" if good else "fail", detail=detail)
+            elif chk.get("type") == "cmd":
+                good, detail = check_cmd(chk, run, key)
+                item.update(status="pass" if good else "fail", detail=detail)
+            elif chk.get("type") == "file":
+                good, detail = check_file(chk)
+                item.update(status="pass" if good else "fail", detail=detail)
+            item["seconds"] = round(time.time() - t0, 1)
+            if item["status"] == "fail":
+                item["tail"] = item["detail"]
+            run.add(item)
+            show(item)
+
+    needs_runtime = any(ch.get("type") == "http" or ch.get("needs") for _s, ch in runnable)
+    if opts.no_runtime or mode == "none" or not needs_runtime:
+        if opts.no_runtime:
+            # Explicit --base-url means "only these targets exist" (e.g. a deployed environment).
+            overridden = {kv.split("=", 1)[0] for kv in (opts.base_url or [])}
+            provided = (overridden or set(base_urls)) | set(opts.provides or [])
+        else:
+            provided = set()
+        execute(provided)
+    else:
+        try:
+            with Runtime(cfg, mode, run) as rt:
+                execute(rt.provides)
+        except RuntimeFailed as e:
+            item = run.add({"kind": "fact", "id": "runtime.up", "label": f"start the system under test ({mode})", "status": "fail",
+                            "required": True, "detail": str(e).splitlines()[0], "tail": str(e)})
+            show(item)
+            run.notes.append("Runtime failed to start, so runtime-dependent facts were NOT verified (this counts as a failure).")
+    return specs
+
+
+# --------------------------------------------------------------------------- pipeline
+
+
+def run_verify(cfg: dict, label: str, args: argparse.Namespace, *, with_facts: bool = True, use_baseline: bool = True) -> tuple:
+    baseline = None
+    if use_baseline and ratchet_config(cfg):
+        baseline = load_baseline(cfg)
+        if baseline is None:
+            say(bad("No baseline yet: this project was adopted, but nobody has recorded what passes today."))
+            say("Run  ./scripts/sdlc baseline  once (it runs every gate and records the result), commit .ai/baseline.json, then run this again.")
+            sys.exit(EXIT_HUMAN)
+    run = Run(label)
+    fail_fast = cfg["loop"]["failFast"] and not getattr(args, "keep_going", False)
+    only = set(getattr(args, "only", None) or [])
+    stage_filter = getattr(args, "stage", None)
+    specs: list = []
+    for stage in cfg["stages"]:
+        if stage_filter and stage != stage_filter:
+            continue
+        say(c(f"\n== {stage} ==", "1"))
+        if stage == "facts":
+            if not (with_facts and cfg["facts"]["enabled"]):
+                say(dim("  (skipped)"))
+                continue
+            specs = run_facts(cfg, run, args)
+        else:
+            gates = [g for g in cfg["gates"] if g["stage"] == stage and (not only or g["id"] in only)]
+            if not gates:
+                say(dim("  (no gates)"))
+            for g in gates:
+                show(run_gate(g, run, baseline))
+        if fail_fast and run.required_failures():
+            run.notes.append(f"Stopped after stage '{stage}' (failFast). Later stages did not run.")
+            break
+    better = [i["id"] for i in run.items if i.get("improved")]
+    if better:
+        msg = f"These gates failed at the baseline and pass now: {', '.join(better)}. Lock the gain in with `./scripts/sdlc baseline --tighten`."
+        run.notes.append(msg)
+        say(ok(f"\n  {msg}"))
+    run.finish(cfg, specs)
+    return run, specs
+
+
+def summarize(run: Run, cfg: dict) -> bool:
+    good = run.passed(cfg.get("facts", {}).get("strictSkips", False))
+    counts = {k: sum(1 for i in run.items if i["status"] == k) for k in ("pass", "fail", "warn", "skip")}
+    say("")
+    say(f"{ok('VERIFIED') if good else bad('NOT VERIFIED')}  {counts['pass']} passed, {counts['fail']} failed, "
+        f"{counts['warn']} warnings, {counts['skip']} skipped  [{rel(run.dir)}/report.md]")
+    return good
+
+
+def snapshot(paths: list) -> dict:
+    out: dict = {}
+    for p in paths:
+        full = ROOT / p
+        files = [full] if full.is_file() else sorted(f for f in full.rglob("*") if f.is_file() and "__pycache__" not in f.parts) if full.is_dir() else []
+        for f in files:
+            out[rel(f)] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
+def changed(before: dict, after: dict) -> list:
+    return sorted([f"{k} (modified)" for k in before if k in after and before[k] != after[k]]
+                  + [f"{k} (deleted)" for k in before if k not in after]
+                  + [f"{k} (added)" for k in after if k not in before])
+
+
+def fingerprint(run: Run) -> str:
+    parts = []
+    for i in run.required_failures():
+        body = re.sub(r"\d+(\.\d+)?", "N", i.get("tail", "") or i.get("detail", ""))[-1500:]
+        parts.append(i["id"] + "|" + body)
+    return hashlib.sha256("\n".join(sorted(parts)).encode()).hexdigest()[:16]
+
+
+def render_prompt(path: str, values: dict) -> str:
+    """Fill {{placeholders}} in ONE pass, so text inserted by a value (e.g. a PRD) is never re-expanded."""
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: str(values.get(m.group(1), m.group(0))), text)
+
+
+def run_agent(cfg: dict, command: str, prompt: str, tag: str, run_dir: Path) -> int:
+    prompt_file = run_dir / f"{tag}.prompt.md"
+    prompt_file.write_text(prompt, encoding="utf-8")
+    if command.startswith(HANDOFF):
+        return run_handoff(cfg, command[len(HANDOFF):], prompt_file, tag, run_dir)
+    log = run_dir / f"{tag}.agent.log"
+    env = os.environ.copy()
+    env.update({"SDLC_PROMPT_FILE": str(prompt_file), "SDLC_PHASE": tag})
+    command = command.replace("{prompt_file}", rel(prompt_file))  # for agents that take the prompt as an argument, not on stdin
+    command = expand_command(command)
+    say(dim(f"  running agent: {command}"))
+    code = run_shell(command, ROOT, log, env=env, timeout=cfg["agent"]["timeoutSeconds"], stdin_text=prompt)
+    say(dim(f"  agent finished (exit {code}); output: {rel(log)}"))
+    if code != 0:
+        for line in agent_output_tail(log):  # the reason is almost always the last thing the agent printed
+            say(warn(f"    agent said: {line}"))
+    return code
+
+
+SIGNED_OUT = re.compile(
+    r"not logged in|/login|log ?in (is )?required|please (log|sign) ?in|unauthori[sz]ed|invalid api key|missing api key"
+    r"|api key (is )?(not set|missing|invalid)|authentication (failed|required|error)", re.I)
+
+
+def agent_output_tail(log: Path, lines: int = 4) -> list:
+    """The last few lines an agent printed (without the `$ command` header the tool writes first)."""
+    kept = [ln.strip() for ln in tail_lines(log, 20).splitlines() if ln.strip() and not ln.startswith("$ ")]
+    return [ln if len(ln) <= 200 else ln[:197] + "..." for ln in kept[-lines:]]
+
+
+# The API answers 404 not_found_error when the model an agent asks for no longer exists. Agent CLIs pick their own
+# default model, so an old install keeps asking for a retired one.
+MODEL_UNAVAILABLE = re.compile(
+    r"not_found_error|invalid model|unknown model"
+    r"|model\b[^\n]{0,80}\b(not found|does not exist|not available|not supported|retired|deprecated|no longer)", re.I)
+
+
+def agent_blocker(run_dir: Path, tag: str, code: int) -> str:
+    """Why an agent that failed cannot have done any work, so trying again or validating is pointless:
+    "signed_out", "model" (the model it asked for is gone), or "" for any other failure."""
+    if code == 0:
+        return ""
+    said = "\n".join(agent_output_tail(run_dir / f"{tag}.agent.log", 8))
+    if SIGNED_OUT.search(said):
+        return "signed_out"
+    return "model" if MODEL_UNAVAILABLE.search(said) else ""
+
+
+def agent_install(program: str) -> str:
+    """Where `program` is on PATH and its version, e.g. "/usr/local/bin/claude (1.0.51 (Claude Code))"; "" if unknown."""
+    exe = find_program(program)
+    if not exe:
+        return ""
+    try:
+        done = subprocess.run([exe, "--version"], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+        version = next(iter((done.stdout or done.stderr).strip().splitlines()), "")
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+    return f"{exe} ({version})" if version else exe
+
+
+def explain_blocker(agent: str, kind: str) -> None:
+    try:
+        program = command_program(agent)
+    except (ValueError, IndexError):
+        program = "the agent"
+    if kind == "model":
+        say(bad("\nThe agent could not use its AI model, so it did nothing: no file was drafted or changed."))
+        say("The model it asked for is not available (see 'agent said' above). That almost always means the agent is out of date:")
+        say("an old version keeps asking for a model that has since been retired.")
+        found = agent_install(program) if program != "the agent" else ""
+        if found:
+            say(f"The one that ran: {found}")
+        if program == CLAUDE_DESKTOP:
+            say("Update the Claude desktop app: Claude > Check for Updates... (macOS) or Help > Check for Updates... (Windows). It keeps its own Claude Code up to date.")
+        elif program == "claude":
+            say("Update it: npm install -g @anthropic-ai/claude-code@latest   (or: claude update)")
+            say("Several installs can exist side by side and the first on PATH wins: `which -a claude` (Windows: `where claude`) lists them.")
+            if find_claude_desktop():
+                say("Or skip the CLI: the Claude desktop app keeps its own, current Claude Code. Use it with  ./scripts/sdlc agent claude-desktop")
+        else:
+            say(f"Update `{program}`, or name a model it still serves in its command: ./scripts/sdlc agent")
+        say("Or use another agent: ./scripts/sdlc agent")
+        return
+    say(bad("\nThe agent is not signed in, so it did nothing: no file was drafted or changed."))
+    if program == CLAUDE_DESKTOP:
+        say("Open the Claude desktop app and sign in there, then run this again.")
+    else:
+        say(f"Run `{program}` once in a terminal and sign in" + (" (type /login)" if program == "claude" else " (or set its API key)") + ", then run this again.")
+    say("Or use another agent: ./scripts/sdlc agent")
+
+
+def failures_markdown(run: Run) -> str:
+    chunks = []
+    for i in run.required_failures():
+        chunks.append(f"### {i['id']}: {i['label']}\n" + (f"Command: `{i['cmd']}`\n" if i.get("cmd") else "")
+                      + f"Result: {i.get('detail') or 'exit ' + str(i.get('exitCode'))}\n"
+                      + ("```text\n" + i.get("tail", "") + "\n```" if i.get("tail") else ""))
+    return "\n\n".join(chunks)
+
+
+# --------------------------------------------------------------------------- dependencies and agent
+
+
+INSTALLED_STATE = EVIDENCE / "installed.json"
+
+
+def manifest_hash(step: dict) -> str:
+    h = hashlib.sha256()
+    for m in step.get("manifests", []):
+        p = ROOT / m
+        h.update(m.encode())
+        h.update(p.read_bytes() if p.is_file() else b"<missing>")
+    return h.hexdigest()
+
+
+def load_installed() -> dict:
+    try:
+        return json.loads(INSTALLED_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_installed(state: dict) -> None:
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    INSTALLED_STATE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def setup_command(step: dict, python: str | None) -> str:
+    """The shell command for a setup step, with the OS-specific parts filled in: {python} (an interpreter that
+    satisfies the project) and {venv_python} (the project's virtual environment). Plain strings, no shell syntax
+    beyond `&&`, so the same step runs in sh, cmd.exe and PowerShell."""
+    command = step["cmd"]
+    # `npm ci` needs a lockfile; without one fall back to `npm install` (decided here, not with `if [ -f ... ]`, which cmd.exe cannot run)
+    if step.get("fallbackCmd") and step.get("lockfile") and not (ROOT / step["cwd"] / step["lockfile"]).exists():
+        command = step["fallbackCmd"]
+    command = command.replace("{venv_python}", venv_python(step.get("venv", ".venv")))
+    if python:
+        command = command.replace("{python}", quote_arg(python))
+    return command
+
+
+def run_setup_step(step: dict, run: Run) -> bool:
+    """Run one setup step (picking an interpreter for Python steps) and record what was installed."""
+    minimum = step.get("minPython")
+    python = None
+    if minimum:  # pick (or offer to install) an interpreter that satisfies the project, never fail with a raw pip error
+        python = resolve_python(minimum, step["label"], interactive=True)
+        if python is None:
+            return False
+        ver = python_version(python) or (0, 0)
+        say(dim(f"  using {python} (Python {ver[0]}.{ver[1]})"))
+    command = setup_command(step, python)
+    say(f"  {step['label']} ...")
+    log = run.logs / f"{step['id']}.log"
+    code = run_shell(command, ROOT / step["cwd"], log, env=os.environ.copy(), timeout=1800)
+    if code != 0:
+        say(bad(f"  FAILED ({step['id']}):\n{tail_lines(log, 30)}"))
+        return False
+    state = load_installed()
+    state[step["id"]] = manifest_hash(step)
+    save_installed(state)
+    return True
+
+
+def stale_steps(cfg: dict) -> list:
+    """Setup steps that never ran (marker missing) or whose dependency manifests changed since they last ran."""
+    state = load_installed()
+    stale = []
+    for step in cfg["setup"]:
+        marker_missing = bool(step.get("marker")) and not (ROOT / step["marker"]).exists()
+        if step.get("trustExisting") and step.get("marker") and not marker_missing and step["id"] not in state:
+            # Dependencies that were here before this tool (an adopted project): take them as they are, and only
+            # reinstall when the manifest changes from now on. Reinstalling over a developer's environment could wipe it.
+            state[step["id"]] = manifest_hash(step)
+            save_installed(state)
+            continue
+        if marker_missing or state.get(step["id"]) != manifest_hash(step):
+            stale.append(step)
+    return stale
+
+
+def ensure_installed(cfg: dict, run: Run) -> bool:
+    stale = stale_steps(cfg)
+    if not stale:
+        return True
+    say(dim("  installing dependencies: " + ", ".join(step["id"] for step in stale)))
+    return all(run_setup_step(step, run) for step in stale)
+
+
+# --------------------------------------------------------------------------- desktop applications
+#
+# Two ways to use a desktop app instead of a command-line program:
+#   {claude_desktop}  the Claude Code that the Claude desktop app downloads and updates for its Code tab: run unattended, like `claude -p`
+#   handoff:<app>     an app you drive (Claude desktop's Code tab, Cursor, VS Code): the tool opens it, puts the instruction on the
+#                     clipboard and waits for you; everything after that (checks, verify, heal) is the same as for any agent
+
+
+def os_name() -> str:
+    return "windows" if IS_WINDOWS else ("macos" if sys.platform == "darwin" else "linux")
+
+
+def claude_desktop_bases() -> list:
+    """Folders where the Claude desktop app keeps the Claude Code it downloads for its Code tab (one folder per version).
+    macOS is checked on a real machine. Windows and Linux (the app's beta) follow the same per-user data convention
+    (%APPDATA%\\Claude, ~/.config/Claude) but have not been checked; SDLC_CLAUDE_DESKTOP names the program directly when it is elsewhere."""
+    if sys.platform == "darwin":
+        return [Path.home() / "Library" / "Application Support" / "Claude" / "claude-code"]
+    if IS_WINDOWS:
+        return [Path(os.environ[name]) / "Claude" / "claude-code" for name in ("APPDATA", "LOCALAPPDATA") if os.environ.get(name)]
+    return [Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "Claude" / "claude-code"]
+
+
+CLAUDE_LAYOUTS = ("claude.exe", "claude", "*/claude.exe", "*/claude", "*/claude.app/Contents/MacOS/claude", "claude.app/Contents/MacOS/claude")
+
+
+def find_claude_in(base: Path) -> Path | None:
+    """The newest Claude Code program under `base`: <version>/<id>/claude.app/Contents/MacOS/claude on macOS, <version>/claude.exe on Windows."""
+    def version(folder: Path) -> tuple:
+        return tuple(int(n) for n in re.findall(r"\d+", folder.name))
+
+    try:
+        folders = sorted((d for d in base.iterdir() if d.is_dir()), key=version, reverse=True)
+    except OSError:
+        return None
+    for folder in folders:
+        for pattern in CLAUDE_LAYOUTS:
+            for found in sorted(folder.glob(pattern)):
+                if found.is_file() and os.access(found, os.X_OK):
+                    return found
+    return None
+
+
+def find_claude_desktop() -> str | None:
+    """Where the Claude desktop app keeps its own Claude Code (it downloads and updates it separately from any `claude` on PATH),
+    or None. SDLC_CLAUDE_DESKTOP names the program directly when it is somewhere else."""
+    override = os.environ.get("SDLC_CLAUDE_DESKTOP", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return str(path) if path.is_file() else None
+    for base in claude_desktop_bases():
+        found = find_claude_in(base)
+        if found:
+            return str(found)
+    return None
+
+
+def find_program(program: str) -> str | None:
+    """Where an agent's program is: on PATH, or, for {claude_desktop}, where the Claude desktop app keeps it."""
+    return find_claude_desktop() if program == CLAUDE_DESKTOP else shutil.which(program)
+
+
+def expand_command(command: str) -> str:
+    """The command with {claude_desktop} replaced by the program's real location (quoted for the shell)."""
+    found = find_claude_desktop() if CLAUDE_DESKTOP in command else None
+    return command.replace(CLAUDE_DESKTOP, quote_arg(found)) if found else command
+
+
+def desktop_apps(cfg: dict) -> list:
+    return list(cfg["agent"].get("desktopApps", []))
+
+
+def desktop_app(cfg: dict, app_id: str) -> dict | None:
+    return next((a for a in desktop_apps(cfg) if a["id"] == app_id), None)
+
+
+def desktop_app_path(app: dict) -> str | None:
+    """Where the app was found on this machine (best effort: it may be installed somewhere unusual), or None."""
+    detect = app.get("detect", {})
+    for raw in detect.get(os_name(), []):
+        path = Path(os.path.expandvars(os.path.expanduser(raw)))
+        if path.exists():
+            return str(path)
+    for program in detect.get("which", []):
+        found = shutil.which(program)
+        if found:
+            return found
+    return None
+
+
+def open_desktop_app(app: dict, instruction: str) -> str | None:
+    """Open the app on this project. Returns the command that worked, or None: the person then opens it themselves."""
+    values = {"{dir}": str(ROOT), "{query}": urllib.parse.quote(instruction, safe="")}
+    for argv in app.get("open", {}).get(os_name(), []):
+        args = []
+        for part in argv:
+            for key, value in values.items():
+                part = part.replace(key, value)
+            args.append(part)
+        exe = shutil.which(args[0])
+        if not exe:
+            continue
+        try:  # no pipes: a launcher that leaves the app running would keep them open
+            done = subprocess.run([exe, *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return " ".join(args)
+    return None
+
+
+def copy_to_clipboard(text: str) -> str | None:
+    """Put `text` on the clipboard. Returns the program that did it, or None when there is none (the text is printed anyway)."""
+    by_os = {
+        "macos": [["pbcopy"]],
+        "windows": [["clip"]],
+        "linux": [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]],
+    }
+    for argv in by_os[os_name()]:
+        exe = shutil.which(argv[0])
+        if not exe:
+            continue
+        try:
+            done = subprocess.run([exe, *argv[1:]], input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return argv[0]
+    return None
+
+
+def handoff_note(cfg: dict, agent: str) -> None:
+    """For a dry run: what a desktop-app agent would do (nothing is opened)."""
+    app = desktop_app(cfg, agent[len(HANDOFF):]) if agent.startswith(HANDOFF) else None
+    if app:
+        say(f"  hand-off      : would open {app['label']} on {ROOT}, copy the instruction, and wait for you to press Enter")
+
+
+def run_handoff(cfg: dict, app_id: str, prompt_file: Path, tag: str, run_dir: Path) -> int:
+    """The agent is a desktop app that a person drives: open it, put the instruction on the clipboard, wait for Enter.
+    Returns 0 when the person says the agent is done; Ctrl-C (or no terminal) stops the whole run."""
+    app = desktop_app(cfg, app_id)
+    if app is None:
+        say(bad(f"'{app_id}' is not a desktop app this project knows (known: {', '.join(a['id'] for a in desktop_apps(cfg))})."))
+        sys.exit(EXIT_USAGE)
+    if not interactive_terminal():
+        say(bad(f"{app['label']} is a desktop app you drive, so this needs a terminal to wait in. Nothing was opened."))
+        say("Run it in a terminal, or choose an agent that runs by itself: ./scripts/sdlc agent")
+        sys.exit(EXIT_HUMAN)
+    instruction = f"Read {rel(prompt_file)} and do exactly what it says."
+    say(c(f"\n== hand-off to {app['label']} ==", "1"))
+    opened = open_desktop_app(app, instruction)
+    copied = copy_to_clipboard(instruction)
+    lines = [f"hand-off to {app['label']}", f"opened: {opened or 'no (open it yourself)'}", f"clipboard: {copied or 'no clipboard program found'}", f"instruction: {instruction}"]
+    (run_dir / f"{tag}.agent.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    say(ok(f"  opened {app['label']}") if opened else warn(f"  could not open {app['label']} for you: open it yourself, on this folder: {ROOT}"))
+    say(ok("  the instruction is on your clipboard") if copied else warn("  no clipboard program found: copy the instruction below yourself"))
+    say(f"\n  Instruction for the agent:  {instruction}\n")
+    if app.get("steps"):
+        say(textwrap.fill(app["steps"], width=96, initial_indent="  ", subsequent_indent="  "))
+    say(dim("  The agent may edit code, tests and dependencies. It may not edit the spec or the gate files: this tool checks that afterwards."))
+    try:
+        input(c("\nPress Enter when the agent has finished (Ctrl-C to stop): ", "1"))
+    except (EOFError, KeyboardInterrupt):
+        say("")
+        say(warn("Stopped. Nothing was verified; run the same command again when the agent is done."))
+        sys.exit(EXIT_HUMAN)
+    return 0
+
+
+def agent_presets(cfg: dict) -> list:
+    return list(cfg["agent"].get("presets", []))
+
+
+def agent_preset_command(cfg: dict, name: str) -> str | None:
+    """The command a preset name stands for ("none" = a human does the coding = ""), or None if `name` is not one."""
+    if name == "none":
+        return ""
+    for preset in agent_presets(cfg):
+        if preset["id"] == name:
+            return preset["command"]
+    return None
+
+
+def read_agent_choice() -> dict:
+    """This person's own choice (`./scripts/sdlc agent`): kept out of git, because every developer has different tools."""
+    try:
+        data = json.loads(AGENT_LOCAL.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def current_agent(cfg: dict, args: argparse.Namespace | None = None) -> tuple:
+    """(command, where it came from). The most specific wins: --agent, SDLC_AGENT_CMD, your own choice, the project default.
+    A value that is just a preset's name (`--agent gemini`) means that preset's command."""
+    explicit, source = getattr(args, "agent", None), "--agent"
+    if explicit is None:
+        explicit, source = os.environ.get("SDLC_AGENT_CMD"), "SDLC_AGENT_CMD"
+    if explicit is not None:
+        explicit = explicit.strip()
+        preset = agent_preset_command(cfg, explicit) if explicit else None
+        return (explicit if preset is None else preset), source
+    mine = "your choice (" + rel(AGENT_LOCAL) + ")"
+    choice = read_agent_choice()
+    name = str(choice.get("preset", ""))
+    if name == "custom" and str(choice.get("command", "")).strip():
+        return str(choice["command"]).strip(), mine
+    preset = agent_preset_command(cfg, name) if name else None
+    if preset is not None:
+        return preset, mine
+    return cfg["agent"]["command"], "the project default"
+
+
+def resolve_agent(cfg: dict, args: argparse.Namespace) -> str:
+    return current_agent(cfg, args)[0]
+
+
+def agent_problem(command: str, cfg: dict | None = None) -> str | None:
+    """Why this agent command cannot run (its program is not installed), or None."""
+    if command.startswith(HANDOFF):  # a desktop app: not finding it is only a note, the person can open it themselves
+        cfg = cfg or load_config()
+        if desktop_app(cfg, command[len(HANDOFF):]) is None:
+            return f"`{command[len(HANDOFF):]}` is not a desktop app this project knows (known: {', '.join(a['id'] for a in desktop_apps(cfg))})"
+        return None
+    try:
+        program = command_program(command)
+    except (ValueError, IndexError):
+        return "the agent command is empty or malformed"
+    if find_program(program) is None:
+        if program == CLAUDE_DESKTOP:
+            return "the Claude desktop app's Claude Code was not found (install the Claude desktop app and open it once)"
+        return f"`{program}` is not installed or not on PATH"
+    return None
+
+
+def agent_table(cfg: dict) -> list:
+    """Every agent this project knows, with where its program (or its desktop app) was found (None = not found on this machine)."""
+    rows = []
+    for preset in agent_presets(cfg):
+        if preset["command"].startswith(HANDOFF):
+            app = desktop_app(cfg, preset["command"][len(HANDOFF):])
+            path = desktop_app_path(app) if app else None
+        else:
+            path = find_program(preset["program"]) if preset.get("program") else None
+        rows.append({**preset, "path": path})
+    return rows
+
+
+def agent_name(cfg: dict, command: str) -> str:
+    """The preset a command belongs to ("claude"), "none" for no agent, or the command itself (shortened) if it is custom."""
+    if not command:
+        return "none"
+    for preset in agent_presets(cfg):
+        if preset["command"] == command:
+            return preset["id"]
+    return "custom: " + (command if len(command) <= 60 else command[:57] + "...")
+
+
+def print_agent_options(cfg: dict, command: str, source: str = "") -> None:
+    """Show every agent whether or not it is installed: what to pick now, and how to get the others."""
+    say(c("\nAI agents (what drafts specs and writes code for you):", "1"))
+    apps_header = False
+    for number, row in enumerate(agent_table(cfg), 1):
+        is_app = row["command"].startswith(HANDOFF)
+        if is_app and not apps_header:
+            say(dim("\n  Desktop apps you drive (the tool opens the app and copies the instruction; you press Enter when the agent is done):"))
+            apps_header = True
+        mark = "*" if command and row["command"] == command else " "
+        if is_app:
+            state = (ok("found        ") + dim(f" {row['path']}")) if row["path"] else warn("not found here")
+        else:
+            state = (ok("installed    ") + dim(f" {row['path']}")) if row["path"] else warn("not installed")
+        say(f"  {mark}{number:<2} {row['id']:15} {row['label']:34} {state}")
+        if not row["path"] and row.get("install"):
+            say(dim(f"                  install: {row['install']}"))
+    say("   c  custom   any command that reads the prompt on stdin (or names the prompt file with {prompt_file})")
+    say("   n  none     a human does the coding; the tool prints the prompt and waits")
+    say(f"\nUsing now: {agent_name(cfg, command)}   ({source})")
+
+
+def save_agent_choice(cfg: dict, name: str, custom: str = "") -> str | None:
+    """Remember this person's choice (outside git). Returns the command now in use ("" = none), or None if it is not valid."""
+    if name == "custom":
+        command = custom.strip()
+        if not command:
+            say(bad("A custom agent needs its command, e.g.  ./scripts/sdlc agent custom --command 'my-agent --prompt-stdin'"))
+            return None
+        data = {"preset": "custom", "command": command}
+    else:
+        found = agent_preset_command(cfg, name)
+        if found is None:
+            known = ", ".join([p["id"] for p in agent_presets(cfg)] + ["custom", "none"])
+            say(bad(f"Unknown agent '{name}'. Choose one of: {known}."))
+            return None
+        command, data = found, {"preset": name}
+    AGENT_LOCAL.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    say(ok(f"Saved: this project will use {name} on this machine ({rel(AGENT_LOCAL)}; not committed)."))
+    if command:
+        problem = agent_problem(command, cfg)
+        if command.startswith(HANDOFF):
+            app = desktop_app(cfg, command[len(HANDOFF):])
+            say(dim("  The tool will open the app and wait: you press Enter when its agent is done (this needs a terminal)."))
+            if app and not desktop_app_path(app):
+                problem = f"{app['label']} was not found on this machine"
+        if problem:
+            install = next((p["install"] for p in agent_presets(cfg) if p["id"] == name and p.get("install")), "")
+            say(warn(f"  {problem}.") + (f" Install it with: {install}" if install else ""))
+            say(dim("  Run `./scripts/sdlc doctor` after installing to check."))
+    return command
+
+
+def choose_agent_interactive(cfg: dict) -> str | None:
+    """Ask which agent to use and remember it. Returns the command to use, or None if nothing was chosen."""
+    rows = agent_table(cfg)
+    try:
+        answer = input("\nChoose a number or a name (Enter keeps things as they are): ").strip().lower()
+        if not answer:
+            return None
+        if answer.isdigit():
+            if not 1 <= int(answer) <= len(rows):
+                say(bad(f"There is no agent number {answer}."))
+                return None
+            answer = rows[int(answer) - 1]["id"]
+        if answer in ("c", "custom"):
+            return save_agent_choice(cfg, "custom", input("Command (it reads the prompt on stdin): "))
+        return save_agent_choice(cfg, "none" if answer == "n" else answer)
+    except (EOFError, KeyboardInterrupt):
+        say("")
+        return None
+
+
+def interactive_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def require_agent(cfg: dict, args: argparse.Namespace, task: str) -> tuple:
+    """(command, problem) of the agent that will do `task`. When there is none, or it is not installed, show the options
+    (and ask, in a terminal) instead of only failing. (None, None) means nothing can run: the options were shown."""
+    agent, source = current_agent(cfg, args)
+    problem = agent_problem(agent, cfg) if agent else None
+    if agent and not problem and agent.startswith(HANDOFF) and not args.dry_run and not interactive_terminal():
+        problem = "a desktop app you drive needs a terminal to wait in, and this is not one"
+    if agent and not problem:
+        return agent, None
+    if args.dry_run and agent:
+        return agent, problem  # a dry run only shows the command, so it may name an agent that is not installed here
+    say(bad(f"The agent cannot run: {problem}.") if agent else bad(f"No agent is configured, so nothing can {task}."))
+    print_agent_options(cfg, agent, source)
+    if interactive_terminal() and not args.dry_run:
+        chosen = choose_agent_interactive(cfg)
+        if chosen and not agent_problem(chosen, cfg):
+            return chosen, None
+        if chosen is not None:  # a pick that cannot run yet: the choice was saved and how to fix it was already said
+            say("\nWith no usable agent nothing can " + task + ". Install it (or pick another with ./scripts/sdlc agent), then run this again."
+                if chosen else "\nWith no agent nothing can " + task + ": a human does the coding. Pick one with ./scripts/sdlc agent to continue.")
+            return None, None
+    say("\nChoose one:  ./scripts/sdlc agent   (or  ./scripts/sdlc agent <name>,  or add  --agent <name>  to this command)")
+    return None, None
+
+
+def cmd_agent(cfg: dict, args: argparse.Namespace) -> int:
+    """List the agents (installed or not) and choose which one this machine uses."""
+    if args.reset:
+        with contextlib.suppress(FileNotFoundError):
+            AGENT_LOCAL.unlink()
+        command, source = current_agent(cfg)
+        say(ok("Your own choice was removed.") + f" Using {agent_name(cfg, command)}   ({source}).")
+        return EXIT_OK
+    choice = args.choice
+    if args.agent_command and not choice:
+        choice = "custom"
+    if choice:
+        return EXIT_OK if save_agent_choice(cfg, choice, args.agent_command or "") is not None else EXIT_USAGE
+    command, source = current_agent(cfg)
+    print_agent_options(cfg, command, source)
+    if args.list or not interactive_terminal():
+        say("\nChoose one:  ./scripts/sdlc agent <name>      e.g.  ./scripts/sdlc agent codex"
+            "\nOne run:     add  --agent <name>  to spec, implement or loop"
+            "\nUndo:        ./scripts/sdlc agent --reset")
+        return EXIT_OK
+    choose_agent_interactive(cfg)
+    return EXIT_OK
+
+
+def work_fingerprint() -> str | None:
+    """A hash of every uncommitted change (edits to tracked files and the content of untracked ones), so a run can tell whether it
+    changed anything. None when this is not a git repository."""
+    if not (ROOT / ".git").exists():
+        return None
+    h = hashlib.sha256(git("diff", "HEAD").encode("utf-8", "replace"))
+    for name in sorted(git("ls-files", "--others", "--exclude-standard").splitlines()):
+        path = ROOT / name
+        h.update(name.encode("utf-8", "replace"))
+        if path.is_file():
+            h.update(path.read_bytes())
+    return h.hexdigest()
+
+
+def dirty_files(exclude: Path) -> list:
+    """Uncommitted changes other than the feature's own spec folder (empty when not a git repository)."""
+    if not (ROOT / ".git").exists():
+        return []
+    skip = rel(exclude).rstrip("/") + "/"
+    out = []
+    for line in git_porcelain():
+        name = line[3:].split(" -> ")[-1].strip().strip('"')
+        if not name.startswith(skip) and not name.startswith(".ai/evidence"):
+            out.append(line)
+    return out
+
+
+def listing(pattern: str) -> str:
+    items = sorted(p for p in ROOT.glob(pattern))
+    return ", ".join(f"`{rel(p)}`" for p in items) or "(none)"
+
+
+# --------------------------------------------------------------------------- requirements documents -> spec
+
+
+SPEC_SOURCES = (".pdf", ".docx", ".md", ".markdown", ".txt", ".rst")
+MAX_SOURCE_CHARS = 40000
+PDF_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f", b"(": b"(", b")": b")", b"\\": b"\\"}
+SOFT_BREAK = "\x00"
+JOIN = "\x01"
+PDF_LIGATURES = {0xFB00: "ff", 0xFB01: "fi", 0xFB02: "fl", 0xFB03: "ffi", 0xFB04: "ffl", 0xFB05: "st", 0xFB06: "st"}
+PDF_TOKEN = re.compile(rb"\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s/\[\]()<>]*|[-+]?\d*\.?\d+|[A-Za-z'\"*]+", re.S)
+
+
+def looks_like_text(text: str | None) -> bool:
+    """Enough real words to be a usable extraction (a garbled or empty one must not be trusted)."""
+    return bool(text) and len(re.findall(r"[A-Za-z]{3,}", text)) >= 15
+
+
+def docx_text(path: Path) -> str:
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(path) as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+    lines = []
+    for para in root.iter(w + "p"):
+        parts = []
+        for node in para.iter():
+            if node.tag == w + "t":
+                parts.append(node.text or "")
+            elif node.tag == w + "tab":
+                parts.append("\t")
+            elif node.tag in (w + "br", w + "cr"):
+                parts.append("\n")
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
+def pdf_text_poppler(path: Path) -> str | None:
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "-layout", "-enc", "UTF-8", str(path), "-"], capture_output=True, encoding="utf-8", errors="replace", timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def pdf_text_pypdf(path: Path) -> str | None:
+    for name in ("pypdf", "PyPDF2"):
+        try:
+            lib = __import__(name)
+        except ImportError:
+            continue
+        try:
+            return "\n\n".join((page.extract_text() or "") for page in lib.PdfReader(str(path)).pages)
+        except Exception:  # a damaged or encrypted PDF: let the next extractor try
+            return None
+    return None
+
+
+def pdf_text_mutool(path: Path) -> str | None:
+    exe = shutil.which("mutool")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "draw", "-q", "-F", "txt", "-o", "-", str(path)], capture_output=True, encoding="utf-8", errors="replace", timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def pdf_literal(token: bytes) -> bytes:
+    body, out, i = token[1:-1], bytearray(), 0
+    while i < len(body):
+        ch = body[i:i + 1]
+        if ch == b"\\" and i + 1 < len(body):
+            nxt = body[i + 1:i + 2]
+            if nxt in PDF_ESCAPES:
+                out += PDF_ESCAPES[nxt]
+                i += 2
+            elif nxt.isdigit():  # octal \ddd
+                j = i + 1
+                while j < len(body) and j < i + 4 and body[j:j + 1].isdigit():
+                    j += 1
+                out.append(int(body[i + 1:j], 8) & 0xFF)
+                i = j
+            else:  # line continuation or an unknown escape
+                i += 2
+            continue
+        out += ch
+        i += 1
+    return bytes(out)
+
+
+def pdf_unfilter(header: bytes, body: bytes) -> bytes | None:
+    """Apply a PDF stream's /Filter chain. None = a filter we cannot undo (images, LZW, encryption)."""
+    import base64
+    import zlib
+
+    found = re.search(rb"/Filter\s*(\[[^\]]*\]|/[A-Za-z0-9]+)", header)
+    if not found:
+        return body
+    for name in re.findall(rb"/([A-Za-z0-9]+)", found.group(1)):
+        if name in (b"FlateDecode", b"Fl"):
+            try:
+                body = zlib.decompress(body)
+            except zlib.error:
+                try:
+                    body = zlib.decompressobj().decompress(body)
+                except zlib.error:
+                    return None
+        elif name in (b"ASCII85Decode", b"A85"):
+            data = body.strip()
+            data = data[2:] if data.startswith(b"<~") else data
+            data = data[:-2] if data.endswith(b"~>") else data
+            try:
+                body = base64.a85decode(data)
+            except ValueError:
+                return None
+        elif name in (b"ASCIIHexDecode", b"AHx"):
+            digits = re.sub(rb"[^0-9A-Fa-f]", b"", body.split(b">")[0])
+            body = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode())
+        else:
+            return None
+    return body
+
+
+def parse_cmap(text: str) -> tuple:
+    """(code -> text, code width in bytes or 0 if unknown) from a PDF ToUnicode CMap (bfchar and bfrange)."""
+    def dec(h: str) -> str:
+        raw = bytes.fromhex(h if len(h) % 2 == 0 else h + "0")
+        return raw.decode("utf-16-be", errors="ignore") if len(raw) % 2 == 0 else raw.decode("latin-1")
+
+    mapping: dict = {}
+    width = 0
+    for block in re.findall(r"begincodespacerange(.*?)endcodespacerange", text, re.S):
+        for lo, _hi in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            width = max(width, len(lo) // 2)
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", text, re.S):
+        for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            mapping[int(src, 16)] = dec(dst)
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", text, re.S):
+        for lo, hi, rest in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(\[[^\]]*\]|<[0-9A-Fa-f]+>)", block):
+            lo_i, hi_i = int(lo, 16), min(int(hi, 16), int(lo, 16) + 65535)
+            if rest.startswith("["):
+                for k, d in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", rest)):
+                    mapping[lo_i + k] = dec(d)
+            else:
+                base = dec(rest[1:-1])
+                for k in range(hi_i - lo_i + 1):
+                    mapping[lo_i + k] = (base[:-1] + chr(ord(base[-1]) + k)) if base else ""
+    return mapping, width
+
+
+def pdf_text_builtin(data: bytes) -> str:
+    """A basic, dependency-free extractor: stream filters, text operators, ToUnicode maps. Best effort only."""
+    cmap: dict = {}
+    cmap_width = 0
+    contents = []
+    for m in re.finditer(rb"(?<!end)stream\r?\n(.*?)\r?\n?endstream", data, re.S):
+        header = data[max(0, m.start() - 500):m.start()].rsplit(b"obj", 1)[-1]
+        body = pdf_unfilter(header, m.group(1))
+        if body is None:
+            continue
+        if b"beginbfchar" in body or b"beginbfrange" in body:
+            mapping, width = parse_cmap(body.decode("latin-1"))
+            cmap.update(mapping)
+            cmap_width = max(cmap_width, width)
+        elif b"BT" in body and b"ET" in body:
+            contents.append(body)
+
+    def decode(tok: bytes) -> str:
+        if tok.startswith(b"("):
+            raw, hexa = pdf_literal(tok), False
+        else:
+            digits = re.sub(rb"\s", b"", tok[1:-1]).decode()
+            raw, hexa = bytes.fromhex(digits if len(digits) % 2 == 0 else digits + "0"), True
+        if not cmap:
+            return raw.decode("latin-1")
+        two_byte = cmap_width == 2 or (cmap_width == 0 and hexa and max(cmap) > 255)
+        width = 2 if (two_byte and len(raw) % 2 == 0) else 1
+        out = []
+        for i in range(0, len(raw), width):
+            code = int.from_bytes(raw[i:i + width], "big")
+            out.append(cmap.get(code, chr(code) if width == 1 and 32 <= code < 127 else ""))
+        return "".join(out)
+
+    pieces: list = []
+    for body in contents:
+        stack: list = []
+        array: list = []
+        in_array, last_y = False, None
+        # Chrome, Skia and some other producers place EVERY glyph with its own move (`8.1 0 Td <0052> Tj`) and write
+        # spaces as real glyphs. A horizontal move then means "next letter", not "next word", so it must not add a space.
+        shown = re.findall(rb"(<[0-9A-Fa-f\s]*>|\((?:\\.|[^\\()])*\))\s*Tj", body)
+        per_glyph = len(shown) >= 8 and sum(1 for s in shown if len(decode(s)) <= 1) / len(shown) > 0.7
+        for tok in PDF_TOKEN.findall(body):
+            if tok == b"[":
+                in_array, array = True, []
+            elif tok == b"]":
+                in_array = False
+                stack.append(("array", array))
+            elif tok[:1] in (b"(", b"<"):
+                (array if in_array else stack).append(("str", tok))
+            elif tok[:1] in (b"+", b"-", b".") or tok[:1].isdigit():
+                (array if in_array else stack).append(("num", float(tok)))
+            elif tok.startswith(b"/"):
+                stack.append(("name", tok))
+            else:
+                op = tok.decode("latin-1")
+                top = stack[-1] if stack else None
+                if op == "Tj" and top and top[0] == "str":
+                    pieces.append(decode(top[1]))
+                elif op == "TJ" and top and top[0] == "array":
+                    for kind, val in top[1]:
+                        if kind == "str":
+                            pieces.append(decode(val))
+                        elif kind == "num" and val < -200:
+                            pieces.append(" ")
+                elif op in ("'", '"') and top and top[0] == "str":
+                    pieces.append("\n" + decode(top[1]))
+                elif op == "T*":
+                    pieces.append("\n")
+                elif op in ("ET", "BT"):
+                    pieces.append(SOFT_BREAK)  # a new text block is a new line only if the next one is placed lower
+                elif op in ("Td", "TD") and top and top[0] == "num":
+                    pieces.append("\n" if top[1] != 0 else ("" if per_glyph else " "))
+                elif op == "Tm" and top and top[0] == "num":
+                    while pieces and pieces[-1] == SOFT_BREAK:
+                        pieces.pop()
+                    if last_y is None or abs(top[1] - last_y) > 1:
+                        pieces.append("\n")
+                    else:  # same line: browsers start a new block for every style change (bold, code, link) and table cell
+                        pieces.append(JOIN if per_glyph else " ")
+                    last_y = top[1]
+                stack = []
+    text = "".join(pieces).replace(SOFT_BREAK, "\n").translate(PDF_LIGATURES)
+    # a JOIN between two blocks on one line is a space, unless the text already has one there or punctuation follows
+    text = re.sub(r"(?<=[\s(\[])" + JOIN + r"|" + JOIN + r"(?=[\s.,;:!?)\]]|$)", "", text).replace(JOIN, " ")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def pdf_reader_name() -> str:
+    if shutil.which("pdftotext"):
+        return "pdftotext"
+    for name in ("pypdf", "PyPDF2"):
+        try:
+            __import__(name)
+            return name
+        except ImportError:
+            pass
+    return "mutool" if shutil.which("mutool") else "built-in basic extractor"
+
+
+def extract_source(path: Path) -> tuple:
+    """(text or None, how it was extracted)."""
+    ext = path.suffix.lower()
+    if ext == ".docx":
+        try:
+            return docx_text(path), "docx (paragraph text; tables are flattened)"
+        except Exception as e:  # not a valid docx
+            return None, f"could not read the .docx ({e})"
+    if ext != ".pdf":
+        return path.read_text(encoding="utf-8", errors="replace"), "plain text"
+    for how, fn in (("pdftotext", pdf_text_poppler), ("pypdf", pdf_text_pypdf), ("mutool", pdf_text_mutool)):
+        text = fn(path)
+        if looks_like_text(text):
+            return text, how
+    try:
+        text = pdf_text_builtin(path.read_bytes())
+    except Exception:
+        text = None
+    if looks_like_text(text):
+        return text, "the built-in basic extractor: text may be incomplete or out of order, so prefer the original file if your tools can read PDFs"
+    return None, "no text could be extracted (a scanned/image PDF needs OCR, or the PDF is protected); read the original file with your own tools"
+
+
+def create_spec_dir(cfg: dict, slug: str, title: str) -> Path:
+    base = ROOT / cfg["facts"]["specsDir"]
+    fid = next_feature_id(cfg)
+    dest = base / f"{fid}-{slug}"
+    shutil.copytree(base / "_template", dest)
+    for f in dest.iterdir():
+        f.write_text(f.read_text(encoding="utf-8").replace("{{ID}}", fid).replace("{{TITLE}}", title).replace("{{SLUG}}", slug), encoding="utf-8")
+    return dest
+
+
+# Words that describe the document, not the feature: "Customer Login Requirements" is the feature "customer-login".
+# Only stripped at the end of a title ("Document Upload" keeps its first word) or after a leading "Requirements for".
+DOCUMENT_WORDS = {"requirement", "requirements", "specification", "specifications", "spec", "specs", "prd", "document", "doc", "brief", "draft"}
+MAX_NAME_WORDS = 5
+
+
+def feature_slug_from_prd(prd_text: str) -> str | None:
+    """The folder name a PRD's own title asks for: `# FEAT-001: Customer Login` -> `customer-login`; None if the title says nothing."""
+    first = next((ln for ln in prd_text.splitlines() if ln.strip()), "")
+    m = re.match(r"#\s*FEAT-\d+\s*[:\-\u2013\u2014]\s*(.+)$", first.strip())
+    if not m or "TODO(prd)" in m.group(1):
+        return None
+    words = [w for w in slugify(m.group(1)).split("-") if w]
+    if len(words) > 2 and words[0] in DOCUMENT_WORDS and words[1] in ("for", "of"):
+        words = words[2:]
+    while words and words[-1] in DOCUMENT_WORDS:
+        words.pop()
+    return "-".join(words[:MAX_NAME_WORDS]) or None
+
+
+def spec_dirs_made_from(specs_dir: Path, src: Path) -> list[Path]:
+    """Specs already drafted from this very document (its copy is in source/), whatever their folder is called now."""
+    found = []
+    for p in sorted(specs_dir.glob("FEAT-*")):
+        copy = p / "source" / src.name
+        try:
+            if copy.is_file() and copy.read_bytes() == src.read_bytes():
+                found.append(p)
+        except OSError:
+            continue
+    return found
+
+
+def name_spec_after_feature(specs_dir: Path, spec_dir: Path) -> Path:
+    """Rename `FEAT-001-requirements` (the file's name) to `FEAT-001-customer-login` (the feature's name) once the PRD has a real title."""
+    parts = spec_dir.name.split("-", 2)
+    slug = feature_slug_from_prd((spec_dir / "prd.md").read_text(encoding="utf-8"))
+    if len(parts) < 3 or not slug or slug == parts[2]:
+        return spec_dir
+    target = specs_dir / f"{parts[0]}-{parts[1]}-{slug}"
+    if any(p.name.split("-", 2)[2:] == [slug] for p in specs_dir.glob("FEAT-*") if p != spec_dir):
+        say(warn(f"  kept the folder name {spec_dir.name}: another spec is already called '{slug}' (rename the folder yourself if you want another name)"))
+        return spec_dir
+    old_rel = rel(spec_dir)
+    spec_dir.rename(target)
+    for name in ("prd.md", "acceptance.json"):  # the draft may cite its own folder, for example the copy of the source
+        f = target / name
+        if f.exists():
+            text = f.read_text(encoding="utf-8")
+            if old_rel in text:
+                f.write_text(text.replace(old_rel, rel(target)), encoding="utf-8")
+    say(f"  named the spec after the feature: {rel(target)}/  (was {spec_dir.name}; pass --name to choose another)")
+    return target
+
+
+def cmd_spec(cfg: dict, args: argparse.Namespace) -> int:
+    """Requirements document in, reviewed-by-you spec out: the agent drafts, the tool validates and sends errors back."""
+    src = Path(args.source).expanduser().resolve()
+    if not src.is_file():
+        say(bad(f"No such file: {args.source}"))
+        return EXIT_HUMAN
+    if src.suffix.lower() not in SPEC_SOURCES:
+        say(bad(f"Unsupported file type '{src.suffix}'. Supported: {', '.join(SPEC_SOURCES)}"))
+        return EXIT_HUMAN
+    say(c(f"\n=== spec from {src.name} ===", "1;35"))
+
+    agent, problem = require_agent(cfg, args, "draft the spec")
+    if agent is None:
+        return EXIT_HUMAN
+
+    specs_dir = ROOT / cfg["facts"]["specsDir"]
+    slug = slugify(args.name or src.stem)
+    existing = [p for p in sorted(specs_dir.glob("FEAT-*")) if p.name.split("-", 2)[2] == slug]
+    if not existing and not args.name:
+        existing = spec_dirs_made_from(specs_dir, src)  # a spec named after its feature is still found by its source document
+    spec_dir = existing[0] if existing else None
+    if spec_dir is not None:
+        prd = spec_dir / "prd.md"
+        if prd.exists() and "TODO(prd)" not in prd.read_text(encoding="utf-8"):
+            say(bad(f"{rel(spec_dir)} already has a finished PRD; this would overwrite your work."))
+            say("Choose another name with --name, or delete the folder first.")
+            return EXIT_HUMAN
+    planned = spec_dir or specs_dir / f"{next_feature_id(cfg)}-{slug}"
+    if not (ROOT / ".git").exists():
+        say(warn("  not a git repository: the agent's changes cannot be reviewed or reverted easily (run `git init` first)"))
+    dirty = dirty_files(planned)
+    if dirty and not args.allow_dirty:
+        say(bad("You have uncommitted changes outside the new spec:"))
+        for line in dirty[:15]:
+            say(f"  {line}")
+        say("Commit or stash them first so you can see exactly what the agent changes (or pass --allow-dirty).")
+        return EXIT_HUMAN
+
+    design_given = list(getattr(args, "design", None) or [])
+    api_sources_given = list(getattr(args, "api", None) or [])
+    if api_sources_given and not cfg.get("api"):
+        say(warn("  --api is ignored: this project has no screen, so it has no API documentation to integrate against"))
+        api_sources_given = []
+    if api_sources_given and not args.dry_run:
+        say(c("\n== API documentation ==", "1"))
+        manifest = api_load()
+        for given in api_sources_given:
+            entry, _ = api_import_one(given, "", manifest)
+            api_save(manifest)
+            say(ok(f"  imported {entry['name']}: {api_describe(entry)}"))
+        say(dim(f"  saved in {API_DIR}/: commit it together with the spec (the agent may not change it)"))
+
+    text, how = extract_source(src)
+    run = Run(f"spec-{slug}")
+    if text:
+        (run.dir / "source.txt").write_text(text, encoding="utf-8")
+        say(ok(f"  read {src.name}: {len(text):,} characters via {how.split(':')[0]}"))
+    else:
+        say(warn(f"  {how}"))
+    shown = text[:MAX_SOURCE_CHARS] if text else "(no text could be extracted: read the file at the path above with your own file tools)"
+    if text and len(text) > MAX_SOURCE_CHARS:
+        shown += f"\n\n[... truncated: {len(text) - MAX_SOURCE_CHARS:,} more characters. The full text is in {rel(run.dir / 'source.txt')}, and the original file is at the path above ...]"
+    targets = ", ".join(f"`{n}` ({u})" for n, u in cfg["runtime"]["targets"].items()) or "(none)"
+    source_in_spec = planned / "source" / src.name
+    questions = run.dir / "QUESTIONS.md"
+    values = {
+        "feature": planned.name.split("-", 2)[0] + "-" + planned.name.split("-", 2)[1],
+        "specDir": rel(planned), "sourceName": src.name, "sourcePath": rel(source_in_spec),
+        "focus": args.focus or "the whole document", "extractor": how, "sourceText": shown,
+        "targets": targets, "questionsFile": rel(questions),
+        "apiReferences": api_references_text(cfg, [api_label(g) if re.match(r"https?://", g) else Path(g).name for g in api_sources_given] if args.dry_run else None) if cfg.get("api") else "",
+        "designReferences": design_references_text(planned, [api_label(g) if re.match(r"https?://", g) else Path(g).name for g in design_given] if args.dry_run else None),
+    }
+    prompt = render_prompt(cfg["agent"]["prompts"]["spec"], values)
+    if args.dry_run:
+        prompt_file = run.dir / "spec.prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        say(ok("\nDry run: nothing was executed or created."))
+        say(f"  agent command : {agent}" + (f"   (WARNING: {problem})" if problem else ""))
+        handoff_note(cfg, agent)
+        named_later = spec_dir is None and not args.name
+        folder = f"{rel(specs_dir)}/{values['feature']}-<feature name>" if named_later else rel(planned)
+        say(f"  would create  : {folder}/  (prd.md, acceptance.json, and a copy of the source in source/" + (", the design in design/" if design_given else "") + ")")
+        if named_later:
+            say(f"                  the folder is named after the feature in the PRD's title once the draft is valid; pass --name <slug> to choose it now")
+        say(f"  prompt        : {rel(prompt_file)}  ({len(prompt.splitlines())} lines, includes the document text)")
+        return EXIT_OK
+
+    if spec_dir is None:
+        spec_dir = create_spec_dir(cfg, slug, args.name.replace("-", " ").title() if args.name else src.stem.replace("-", " ").replace("_", " ").title())
+        say(f"  created {rel(spec_dir)}/")
+    (spec_dir / "source").mkdir(exist_ok=True)
+    shutil.copy2(src, spec_dir / "source" / src.name)
+    if design_given:
+        say(c("\n== design ==", "1"))
+        for entry in design_import_sources(spec_dir / "design", design_given):
+            say(ok(f"  imported {entry['file']}   {ref_describe(entry)}"))
+        values["designReferences"] = design_references_text(spec_dir)  # the prompt now lists the pictures that were imported
+        prompt = render_prompt(cfg["agent"]["prompts"]["spec"], values)
+
+    # the agent may write the two spec files and nothing else
+    integ = cfg["integrity"]
+    others = [rel(d) for d in specs_dir.iterdir() if d.is_dir() and d != spec_dir]
+    guard = integ["protected"] + others
+    before_snap, before_dirty = snapshot(guard), set(dirty_files(spec_dir))
+    targets_set = set(cfg["runtime"]["targets"])
+    for attempt in range(1, args.max_attempts + 1):
+        say(c(f"\n== agent: drafting the spec (attempt {attempt}/{args.max_attempts}) ==", "1"))
+        code = run_agent(cfg, agent, prompt, f"spec-{attempt}", run.dir)
+        blocker = agent_blocker(run.dir, f"spec-{attempt}", code)
+        if blocker:
+            explain_blocker(agent, blocker)
+            return EXIT_HUMAN
+        if code != 0:
+            say(warn(f"  the agent exited with {code}; validation below decides whether the draft is usable"))
+        stray = sorted(set(dirty_files(spec_dir)) - before_dirty)
+        violations = changed(before_snap, snapshot(guard)) + stray
+        if violations:
+            say(bad("\nINTEGRITY VIOLATION: spec drafting may only write files inside the new spec folder, but these changed:"))
+            for v in violations:
+                say(bad(f"  - {v}"))
+            say("Revert them (git checkout -- <path>; remove untracked files) and run again.")
+            (run.dir / "integrity-violation.md").write_text("\n".join(violations), encoding="utf-8")
+            return EXIT_INTEGRITY
+        if questions.exists() and questions.read_text(encoding="utf-8").strip():
+            say(bad("\nThe agent could not draft a spec:"))
+            say(questions.read_text(encoding="utf-8").strip())
+            return EXIT_HUMAN
+        spec = next((sp for sp in load_specs(cfg) if sp["dir"] == spec_dir), None)
+        good, errors = traceability(spec, targets_set) if spec else (False, ["the spec folder disappeared"])
+        if good:
+            break
+        say(warn(f"  the draft is not valid yet ({len(errors)} problem(s)):"))
+        for e in errors[:10]:
+            say(f"    - {e}")
+        if attempt == args.max_attempts:
+            say(bad(f"\nThe draft is still invalid after {attempt} attempts. Fix {rel(spec_dir)}/ by hand (skills: write-prd, write-fact-checks)."))
+            return EXIT_FAIL
+        prompt = render_prompt(cfg["agent"]["prompts"]["specFix"], {
+            "feature": values["feature"], "specDir": values["specDir"], "sourceName": src.name, "targets": targets,
+            "attempt": attempt + 1, "maxAttempts": args.max_attempts, "errors": "\n".join(f"- {e}" for e in errors),
+        })
+
+    if not args.name:
+        spec_dir = name_spec_after_feature(specs_dir, spec_dir)
+    prd_text = (spec_dir / "prd.md").read_text(encoding="utf-8")
+    assumptions = len(re.findall(r"ASSUMPTION", prd_text))
+    say(ok(f"\nDraft ready: {rel(spec_dir)}/"))
+    say(f"  {len(spec['acs'])} acceptance criteria, {len(spec['checks'])} checks, {assumptions} assumption(s) for you to confirm")
+    say(warn("This is a DRAFT written by an AI. Read it before anyone implements it (skill: .ai/skills/review-spec):"))
+    say(f"  1. compare {rel(spec_dir / 'prd.md')} and acceptance.json with {src.name} (each criterion cites its source)")
+    say("  2. confirm or change every ASSUMPTION and answer the open questions, then set `Status: Accepted`")
+    say(f"  3. ./scripts/sdlc implement {values['feature']}")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- onboard: an agent maps the existing code, the tool checks what it can
+#
+# The agent drafts two files (a map of the repository and the conventions its code follows) and a person reviews them. An AI's
+# description of a code base is only worth having if it is true, so the tool checks everything that can be checked mechanically
+# against the repository itself: every path the draft cites exists, every `npm run x` / `make x` / `sdlc x` it names is real, every
+# convention points at the code it was seen in, and nothing is left as a placeholder. What it cannot check (is the description
+# right?) stays with the person, and the files say so with `Status: Draft` until they have been read.
+
+ONBOARD_MIN_CHARS = 300
+# A name with one of these extensions is taken to be a file; names without one are only checked when they contain a "/".
+PATH_EXTENSIONS = {
+    "json", "toml", "yaml", "yml", "md", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "rs", "java", "kt", "rb", "php", "cs",
+    "sh", "cfg", "ini", "txt", "lock", "sql", "html", "css", "scss", "xml", "gradle", "mk", "env", "tf", "vue", "svelte",
+}
+# Generated or installed locations: a draft may mention them without them being in the repository.
+GENERATED_TOP = {"node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".nuxt", ".output", "coverage", "target", ".git", ".tox", ".cache", ".mypy_cache"}
+GUIDANCE_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONVENTIONS.md", ".cursorrules", ".windsurfrules", ".github/copilot-instructions.md")
+TREE_SKIP = GENERATED_TOP | {".pytest_cache", ".ruff_cache", ".turbo", ".idea", ".gradle", ".terraform"}
+CODE_FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
+CODE_SPAN = re.compile(r"`([^`\n]+)`")
+RUN_SCRIPT = re.compile(r"(?<![\w./-])(?:npm|pnpm|yarn|bun)\s+run\s+([A-Za-z0-9:_.-]+)")
+MAKE_TARGET = re.compile(r"(?<![\w./-])make\s+([A-Za-z0-9_.-]+)")
+SDLC_COMMAND = re.compile(r"(?<![\w-])\.?[/\\]?\.ai[/\\]sdlc(?:\.cmd)?\s+([a-z][a-z-]*)")
+BOLD_BULLET = re.compile(r"^[-*]\s+\*\*")
+STATUS_DRAFT = re.compile(r"^Status:\s*Draft", re.I | re.M)
+
+
+def repo_files() -> list:
+    """Every file of the repository the way git sees it (tracked, and untracked but not ignored); a folder walk without git."""
+    if (ROOT / ".git").exists():
+        listed = git("ls-files", "-co", "--exclude-standard")
+        if listed:
+            return sorted({f for f in listed.splitlines() if not f.startswith(".ai/evidence/")})
+    files = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in TREE_SKIP)
+        for name in sorted(filenames):
+            path = Path(dirpath, name).relative_to(ROOT).as_posix()
+            if not path.startswith(".ai/evidence/"):
+                files.append(path)
+    return files
+
+
+def repo_tree(files: list, depth: int = 3, max_lines: int = 160) -> str:
+    """A bounded map of the repository: top-level files, then folders (with how many files each holds), breadth first."""
+    counts: dict = {}
+    for f in files:
+        parts = f.split("/")
+        for d in range(1, min(len(parts), depth + 1)):
+            key = "/".join(parts[:d])
+            counts[key] = counts.get(key, 0) + 1
+    top_files = [f for f in files if "/" not in f]
+    lines = [f"{name}" for name in top_files[:40]] + ([f"... {len(top_files) - 40} more files at the top level"] if len(top_files) > 40 else [])
+    shown = sorted(counts, key=lambda k: (k.count("/"), k))[: max(0, max_lines - len(lines))]
+    lines += [f"{k}/  ({counts[k]} file{'s' if counts[k] != 1 else ''})" for k in sorted(shown)]
+    if len(counts) > len(shown):
+        lines.append(f"... {len(counts) - len(shown)} more folders below this depth or beyond the line limit")
+    return "\n".join(lines) or "(empty)"
+
+
+def existing_guidance(files: list) -> list:
+    return [f for f in files if f in GUIDANCE_FILES or f.startswith(".cursor/rules/")]
+
+
+def strip_fences(text: str) -> str:
+    return CODE_FENCE.sub("", text)
+
+
+def path_claim(span: str) -> str | None:
+    """The repository path a backticked span claims to be, or None when it is not (clearly) a path: a URL, a route (/api/x),
+    a command, a package name, a method call. A name with a "/" is checked when its first part is a folder of this repository,
+    when it ends with "/", or when it looks like a file; a bare name only when it looks like a file."""
+    s = re.sub(r":\d+(?:-\d+)?$", "", span.strip())
+    if s.startswith("./"):
+        s = s[2:]
+    if not s or not re.fullmatch(r"[A-Za-z0-9_.@+*/-]+", s) or s.startswith(("/", "@", "-", ".../")) or "//" in s or ".." in s.split("/"):
+        return None
+    first = s.split("/")[0]
+    if first in GENERATED_TOP or s.startswith(".ai/evidence"):
+        return None
+    last = s.rstrip("/").rsplit("/", 1)[-1]
+    filey = "." in last and last.rsplit(".", 1)[-1].lower() in PATH_EXTENSIONS
+    if "/" in s:
+        return s if s.endswith("/") or filey or (ROOT / first).exists() or "*" in first else None
+    return s if filey or ("*" in s and "." in last) else None
+
+
+# Names of the files and folders anywhere in the repository (filled by validate_onboard). A draft that says "`ConfigForm.tsx`" or "`core/`"
+# under a folder it has just named is citing something real, and rejecting it would only teach agents to repeat the folder in every sentence.
+REPO_NAMES: set = set()
+
+
+def git_ignored(claim: str) -> bool:
+    """A path git ignores is a generated or local artefact (a build output, a virtual environment): citing it is not citing something that should be committed."""
+    if not (ROOT / ".git").exists():
+        return False
+    try:
+        return subprocess.run(["git", "check-ignore", "-q", "--", claim], cwd=str(ROOT), capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def path_exists(claim: str) -> bool:
+    bare = "/" not in claim.rstrip("/")
+    if "*" in claim:
+        if bare:  # `*.test.ts`: some file or folder with a matching name
+            return any(fnmatch.fnmatch(name, claim.rstrip("/")) for name in REPO_NAMES)
+        try:
+            return next(ROOT.glob(claim.rstrip("/")), None) is not None
+        except (ValueError, NotImplementedError, OSError):
+            return False
+    if (ROOT / claim.rstrip("/")).exists():
+        return True
+    if bare and (claim.rstrip("/") in REPO_NAMES or (claim.startswith(".") and any(name.endswith(claim) for name in REPO_NAMES))):
+        return True  # a name (`orders.js`, `core/`) or a suffix (`.test.ts`) that exists somewhere
+    return git_ignored(claim)
+
+
+def suggest_paths(claim: str) -> str:
+    """For a cited file that is not where the draft says: the files of that name that do exist elsewhere."""
+    name = claim.rstrip("/").rsplit("/", 1)[-1]
+    close = [f for f in repo_files() if f.rsplit("/", 1)[-1] == name][:3]
+    return f" (did you mean {', '.join('`' + f + '`' for f in close)}?)" if close else ""
+
+
+def code_text(text: str) -> str:
+    """What a draft marks as code: fenced blocks and backticked spans (prose like "make sure" is not a command)."""
+    fenced = [m.group(0) for m in CODE_FENCE.finditer(text)]
+    return "\n".join(fenced + CODE_SPAN.findall(strip_fences(text)))
+
+
+def repo_scripts() -> tuple:
+    """(package.json script names anywhere in the repository, Makefile targets)."""
+    scripts, targets = set(), set()
+    for f in repo_files():
+        name = f.rsplit("/", 1)[-1]
+        try:
+            if name == "package.json":
+                scripts |= set((json.loads((ROOT / f).read_text(encoding="utf-8")).get("scripts") or {}))
+            elif name in ("Makefile", "makefile", "GNUmakefile"):
+                targets |= set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:(?!=)", (ROOT / f).read_text(encoding="utf-8", errors="replace"), re.M))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return scripts, targets
+
+
+def sdlc_commands() -> set:
+    parsers = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    return set(parsers.choices)
+
+
+def evidence_blocks(text: str) -> list:
+    """Bold-led list items ("- **Thing**: ...") with everything indented under them, outside an "open questions" section."""
+    blocks, current, skipping = [], None, False
+    for line in text.splitlines():
+        if re.match(r"^#{1,6}\s", line):
+            skipping = bool(re.search(r"open question|assumption|unknown|conflict|not sure", line, re.I))
+            if current is not None:
+                blocks.append(current)
+                current = None
+        elif BOLD_BULLET.match(line):
+            if current is not None:
+                blocks.append(current)
+            current = None if skipping else [line]
+        elif current is not None and (line.strip() == "" or line.startswith((" ", "\t"))):
+            current.append(line)
+        elif current is not None:
+            blocks.append(current)
+            current = None
+    if current is not None:
+        blocks.append(current)
+    return ["\n".join(b) for b in blocks]
+
+
+def check_context_file(path: str, text: str, headings: list, min_items: int) -> tuple:
+    """Everything about one drafted file that can be checked against the repository. Returns (problems, stats)."""
+    problems, stats = [], {"paths": 0, "commands": 0}
+    if len(text.strip()) < ONBOARD_MIN_CHARS:
+        problems.append(f"{path} is nearly empty ({len(text.strip())} characters): describe what is actually in the repository")
+    if "TODO(onboard)" in text:
+        problems.append(f"{path} still contains TODO(onboard) placeholders")
+    if not STATUS_DRAFT.search("\n".join(text.splitlines()[:8])):
+        problems.append(f"{path}: the first lines must include `Status: Draft (drafted by an agent; a human must review it)`")
+    for label, pattern in headings:
+        if not re.search(rf"^#{{1,6}}\s*.*(?:{pattern})", text, re.I | re.M):
+            problems.append(f"{path}: missing a section about {label} (a heading containing: {pattern.replace('|', ' / ')})")
+
+    prose = strip_fences(text)
+    seen: set = set()
+    for span in CODE_SPAN.findall(prose):
+        claim = path_claim(span)
+        if claim is None or claim in seen:
+            continue
+        seen.add(claim)
+        stats["paths"] += 1
+        if not path_exists(claim):
+            problems.append(f"{path} cites `{claim}`, which does not exist in this repository (paths are relative to the repository root){suggest_paths(claim)}")
+
+    scripts, targets = repo_scripts()
+    commands = sdlc_commands()
+    code = code_text(text)
+    for name in sorted(set(RUN_SCRIPT.findall(code))):
+        stats["commands"] += 1
+        if name not in scripts:
+            problems.append(f"{path} names `... run {name}`, but no package.json defines a script called {name} (defined: {', '.join(sorted(scripts)) or 'none'})")
+    for name in sorted(set(MAKE_TARGET.findall(code))):
+        stats["commands"] += 1
+        if name not in targets:
+            problems.append(f"{path} names `make {name}`, but no Makefile defines that target (defined: {', '.join(sorted(targets)) or 'no Makefile'})")
+    for name in sorted(set(SDLC_COMMAND.findall(code))):
+        stats["commands"] += 1
+        if name not in commands:
+            problems.append(f"{path} names `sdlc {name}`, which is not a command (commands: {', '.join(sorted(commands))})")
+
+    items = evidence_blocks(text)
+    if len(items) < min_items:
+        problems.append(f"{path}: expected at least {min_items} bold-led items (`- **Name**: ...`), found {len(items)}")
+    for block in items:
+        claims = [p for p in (path_claim(s) for s in CODE_SPAN.findall(strip_fences(block))) if p]
+        if not any(path_exists(p) for p in claims):
+            problems.append(f"{path}: this item cites no existing file as evidence (name where in the code it was seen, in backticks): {block.strip().splitlines()[0][:90]}")
+    return problems, stats
+
+
+ONBOARD_SECTIONS = {
+    "architecture": ([("what this is", "purpose|overview|what this"), ("the layout", "layout|structure"), ("entry points", "entry points?"),
+                      ("open questions", "open questions|assumptions|unknown")], 3),
+    "conventions": ([("conventions", "convention"), ("open questions and conflicts", "open questions|conflict|unclear|not sure")], 3),
+}
+
+
+def validate_onboard(cfg: dict) -> tuple:
+    problems, stats = [], {"paths": 0, "commands": 0, "files": 0}
+    REPO_NAMES.clear()
+    for f in repo_files():
+        if not f.startswith(".ai/"):  # the overlay's own files (sdlc.py, commands.md) must not vouch for names a draft claims about the project
+            REPO_NAMES.update(f.split("/"))
+    for key, (headings, min_items) in ONBOARD_SECTIONS.items():
+        path = cfg["onboard"][key]
+        file = ROOT / path
+        if not file.is_file():
+            problems.append(f"{path} was not written")
+            continue
+        found, counts = check_context_file(path, file.read_text(encoding="utf-8", errors="replace"), headings, min_items)
+        problems += found
+        stats["files"] += 1
+        stats["paths"] += counts["paths"]
+        stats["commands"] += counts["commands"]
+    return problems, stats
+
+
+def context_state(cfg: dict) -> list:
+    """(path, "missing" | "draft" | "reviewed") for each file `onboard` writes."""
+    out = []
+    for path in (cfg.get("onboard") or {}).values():
+        file = ROOT / path
+        if not file.is_file():
+            out.append((path, "missing"))
+        else:
+            head = "\n".join(file.read_text(encoding="utf-8", errors="replace").splitlines()[:8])
+            out.append((path, "draft" if STATUS_DRAFT.search(head) else "reviewed"))
+    return out
+
+
+def dirty_outside(allowed: list) -> list:
+    """Uncommitted changes to anything except the allowed files (and the evidence folder). Empty when not a git repository."""
+    if not (ROOT / ".git").exists():
+        return []
+    out = []
+    for line in git_porcelain("-uall"):
+        name = line[3:].split(" -> ")[-1].strip().strip('"')
+        if name not in allowed and not name.startswith(".ai/evidence"):
+            out.append(line)
+    return out
+
+
+def cmd_onboard(cfg: dict, args: argparse.Namespace) -> int:
+    """An agent drafts a map of the repository and its conventions; the tool checks every claim it can; a person reviews."""
+    if not cfg.get("onboard") or "onboard" not in cfg["agent"]["prompts"]:
+        say(bad("`onboard` is for a repository adopted with `scaffolder adopt`: this project has no existing code to map."))
+        return EXIT_USAGE
+    targets = [cfg["onboard"][k] for k in ONBOARD_SECTIONS]
+    if args.max_attempts < 1:
+        die("--max-attempts must be at least 1")
+    say(c("\n=== onboard: describe this repository ===", "1;35"))
+    agent, problem = require_agent(cfg, args, "draft the repository context")
+    if agent is None:
+        return EXIT_HUMAN
+    present = [t for t in targets if (ROOT / t).exists()]
+    if present and not args.force:
+        say(bad("These files already exist, so drafting again would overwrite your work:"))
+        for t in present:
+            say(f"  {t}")
+        say("Edit them by hand, or pass --force to have the agent redraft them (your versions are kept in the evidence folder).")
+        return EXIT_HUMAN
+    if not (ROOT / ".git").exists():
+        say(warn("  not a git repository: the agent's changes cannot be reviewed or reverted easily (run `git init` first)"))
+    dirty = dirty_outside(targets)
+    if dirty and not args.allow_dirty:
+        say(bad("You have uncommitted changes:"))
+        for line in dirty[:15]:
+            say(f"  {line}")
+        say("Commit or stash them first so you can see exactly what the agent changes (or pass --allow-dirty).")
+        return EXIT_HUMAN
+
+    run = Run("onboard")
+    files = repo_files()
+    guidance = existing_guidance(files)
+    questions = run.dir / "QUESTIONS.md"
+    integ = cfg["integrity"]
+    values = {
+        "architectureFile": targets[0], "conventionsFile": targets[1], "questionsFile": rel(questions),
+        "tree": repo_tree([f for f in files if not f.startswith(".ai/")]),  # the overlay itself is not the project
+        "stack": "\n".join(f"- {st['id'].split('.')[0]}: `{st['cwd']}/` (dependency manifest: {', '.join('`' + m + '`' for m in st.get('manifests', []))})"
+                           for st in cfg["setup"]) or "(no install steps were detected)",
+        "gates": "\n".join(f"- `{g['id']}`: `{g['cmd']}` (in `{g['cwd']}`)" for g in cfg["gates"]) or "(none)",
+        "existingGuidance": "\n".join(f"- `{g}`" for g in guidance) or "(none)",
+        "previous": ("Earlier drafts exist at " + ", ".join(f"`{t}`" for t in present) + ". Read them: keep what is still true and checkable, drop what is not, and do not discard a person's corrections.")
+                    if present else "There is no earlier draft.",
+        "rules": listing(".ai/rules/*.md"), "commands": ".ai/context/commands.md",
+    }
+    prompt = render_prompt(cfg["agent"]["prompts"]["onboard"], values)
+    if args.dry_run:
+        prompt_file = run.dir / "onboard.prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        say(ok("\nDry run: nothing was executed or written."))
+        say(f"  agent command : {agent}" + (f"   (WARNING: {problem})" if problem else ""))
+        handoff_note(cfg, agent)
+        say(f"  would write   : {', '.join(targets)}")
+        say(f"  prompt        : {rel(prompt_file)}  ({len(prompt.splitlines())} lines; {len(files)} files in the repository, {len(guidance)} existing guidance file(s) to fold in)")
+        return EXIT_OK
+
+    for t in present:  # --force: the earlier version is kept
+        keep = run.dir / "previous" / t
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / t, keep)
+    guard = integ["protected"] + integ["protectedWhileHealing"] + guidance
+    before_snap, before_dirty = snapshot(guard), set(dirty_outside(targets))
+    for attempt in range(1, args.max_attempts + 1):
+        say(c(f"\n== agent: describing the repository (attempt {attempt}/{args.max_attempts}) ==", "1"))
+        code = run_agent(cfg, agent, prompt, f"onboard-{attempt}", run.dir)
+        blocker = agent_blocker(run.dir, f"onboard-{attempt}", code)
+        if blocker:
+            explain_blocker(agent, blocker)
+            return EXIT_HUMAN
+        if code != 0:
+            say(warn(f"  the agent exited with {code}; validation below decides whether the draft is usable"))
+        violations = changed(before_snap, snapshot(guard)) + sorted(set(dirty_outside(targets)) - before_dirty)
+        if violations:
+            say(bad("\nINTEGRITY VIOLATION: onboarding may only write the two files below, but these changed:"))
+            for t in targets:
+                say(f"  (allowed) {t}")
+            for v in violations:
+                say(bad(f"  - {v}"))
+            say("Revert them (git checkout -- <path>; remove untracked files) and run again. Existing guidance files (AGENTS.md, CLAUDE.md, ...) are read, never edited.")
+            (run.dir / "integrity-violation.md").write_text("\n".join(violations), encoding="utf-8")
+            return EXIT_INTEGRITY
+        if questions.exists() and questions.read_text(encoding="utf-8").strip():
+            say(bad("\nThe agent could not describe the repository:"))
+            say(questions.read_text(encoding="utf-8").strip())
+            return EXIT_HUMAN
+        for t in targets:  # what the agent wrote on this attempt, kept for review (and for replaying the checks offline)
+            if (ROOT / t).is_file():
+                kept = run.dir / f"attempt-{attempt}" / t
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / t, kept)
+        errors, stats = validate_onboard(cfg)
+        if not errors:
+            break
+        say(warn(f"  the draft has {len(errors)} problem(s):"))
+        for e in errors[:10]:
+            say(f"    - {e}")
+        if len(errors) > 10:
+            say(f"    ... and {len(errors) - 10} more")
+        if attempt == args.max_attempts:
+            say(bad(f"\nThe draft is still not valid after {attempt} attempts. Fix {' and '.join(targets)} by hand; run `./scripts/sdlc onboard --dry-run` to see the prompt."))
+            return EXIT_FAIL
+        prompt = render_prompt(cfg["agent"]["prompts"]["onboardFix"], {
+            "attempt": attempt + 1, "maxAttempts": args.max_attempts, "errors": "\n".join(f"- {e}" for e in errors),
+            "architectureFile": targets[0], "conventionsFile": targets[1], "questionsFile": rel(questions),
+        })
+
+    say(ok("\nDraft ready:"))
+    for t in targets:
+        say(f"  {t}")
+    say(f"  checked against the repository: {stats['paths']} cited path(s) exist, {stats['commands']} command(s) are real, every item cites code")
+    say(warn("This is a DRAFT written by an AI. The tool can check that what it cites exists, not that its description is right. Read it:"))
+    say("  1. correct anything wrong or misleading; answer the open questions or leave them listed")
+    say("  2. change each file's `Status: Draft ...` line to `Status: Reviewed`")
+    say("  3. commit them: agents read these files before every task, so a wrong sentence misleads every one of them")
+    return EXIT_OK
+
+
+def cmd_sync(cfg: dict, args: argparse.Namespace) -> int:
+    run = Run("sync")
+    stale = stale_steps(cfg)
+    if not stale:
+        say(ok("dependencies are up to date"))
+        return EXIT_OK
+    say(dim("  installing dependencies: " + ", ".join(step["id"] for step in stale)))
+    for step in stale:
+        if not run_setup_step(step, run):
+            return EXIT_FAIL
+    say(ok("dependencies installed"))
+    return EXIT_OK
+
+
+def cmd_implement(cfg: dict, args: argparse.Namespace) -> int:
+    """Spec in, verified code out: validate the spec, set up, baseline, run the agent, sync deps, verify + heal."""
+    specs_dir = cfg["facts"]["specsDir"]
+    spec_dir = find_spec(cfg, args.name)
+    if spec_dir is None:
+        existing = sorted(p.name for p in (ROOT / specs_dir).glob("FEAT-*") if not p.name.startswith(EXAMPLE_FEATURE))
+        say(bad(f"No feature '{args.name}' under {specs_dir}/."))
+        say("Create one with ./scripts/sdlc new <slug>, write its prd.md and acceptance.json, then run this again."
+            + (f"\nExisting features: {', '.join(existing)}" if existing else ""))
+        return EXIT_HUMAN
+    fid = spec_dir.name.split("-", 2)[0] + "-" + spec_dir.name.split("-", 2)[1]
+    say(c(f"\n=== implement {fid} from {rel(spec_dir)}/ ===", "1;35"))
+
+    # 0. the worked example is already built: running an agent on it would change nothing, so say so instead
+    if fid == EXAMPLE_FEATURE:
+        say(warn(f"{fid} is the worked example, and it is already built: its code and tests ship with this project."))
+        say("There is nothing left for an agent to write, so `implement` would not change a single file.\n")
+        say("  See it proven against the running system:  ./scripts/sdlc verify")
+        say("  Have an agent build something new:")
+        say("    ./scripts/sdlc new <slug>                 then write its prd.md and acceptance.json")
+        say("    ./scripts/sdlc spec requirements.pdf      or let an agent draft them from a requirements document")
+        say("    ./scripts/sdlc implement FEAT-001         the agent writes the code and the loop proves it")
+        return EXIT_HUMAN
+
+    # 1. the spec is the contract: it must be complete before an agent spends effort on it
+    spec = next(sp for sp in load_specs(cfg) if sp["dir"] == spec_dir)
+    good, errors = traceability(spec, set(cfg["runtime"]["targets"]))
+    if not good:
+        say(bad("The spec is not ready to implement:"))
+        for e in errors:
+            say(f"  - {e}")
+        say("Finish prd.md and acceptance.json (skills: .ai/skills/write-prd, write-fact-checks), then run this again.")
+        return EXIT_HUMAN
+    say(ok(f"  spec ok: {len(spec['acs'])} acceptance criteria, {len(spec['checks'])} checks, every criterion covered"))
+
+    # 2. an agent must be configured and installed
+    agent, problem = require_agent(cfg, args, "write the code")
+    if agent is None:
+        return EXIT_HUMAN
+
+    # 3. the agent's changes must be reviewable: start from a clean tree (only the spec may be uncommitted)
+    if not (ROOT / ".git").exists():
+        say(warn("  not a git repository: the agent's changes cannot be reviewed or reverted easily (run `git init` first)"))
+    dirty = dirty_files(spec_dir)
+    if dirty and not args.allow_dirty:
+        say(bad("You have uncommitted changes outside this feature's spec:"))
+        for line in dirty[:15]:
+            say(f"  {line}")
+        say("Commit or stash them first so you can review exactly what the agent changes (or pass --allow-dirty).")
+        return EXIT_HUMAN
+
+    run = Run(f"implement-{fid}")
+    # 4. toolchain: install what is missing, so nobody runs `setup` by hand first
+    if not args.dry_run and not ensure_installed(cfg, run):
+        return EXIT_FAIL
+
+    # 5. baseline: a red start would blame the agent for problems that were already there
+    if not args.skip_baseline and not args.dry_run:
+        say(c("\n== baseline (gates, before the agent starts) ==", "1"))
+        base_args = argparse.Namespace(stage=None, only=None, keep_going=False)
+        base, _ = run_verify(cfg, "baseline", base_args, with_facts=False)
+        if not summarize(base, cfg):
+            say(bad("The project is already failing before any change. Fix that first (or pass --skip-baseline)."))
+            return EXIT_HUMAN
+
+    # 6. the prompt: the spec itself plus how this repository works
+    integ = cfg["integrity"]
+    questions = run.dir / "QUESTIONS.md"
+    stack = "\n".join(
+        f"- {st['id'].split('.')[0]}: `{st['cwd']}/` (dependency manifest: {', '.join('`' + m + '`' for m in st.get('manifests', []))})"
+        for st in cfg["setup"]
+    )
+    prompt = render_prompt(cfg["agent"]["prompts"]["implement"], {
+        "feature": fid,
+        "specDir": rel(spec_dir),
+        "prd": (spec_dir / "prd.md").read_text(encoding="utf-8").strip(),
+        "acceptance": (spec_dir / "acceptance.json").read_text(encoding="utf-8").strip(),
+        "stack": stack or "(no components)",
+        "gates": ", ".join(f"`{g['id']}`" for g in cfg["gates"]),
+        "rules": listing(".ai/rules/*.md"),
+        "skills": listing(".ai/skills/*/SKILL.md"),
+        "protected": ", ".join(f"`{p}`" for p in integ["protected"] + integ["protectedWhileHealing"]),
+        "questionsFile": rel(questions),
+        "context": listing(".ai/context/*.md"),
+        "designReferences": design_references_text(spec_dir),
+        "apiReferences": api_references_text(cfg) if cfg.get("api") else "",
+    })
+    for path, state in context_state(cfg):
+        if state == "draft":
+            say(warn(f"  note: {path} is still an unreviewed draft; the agent will use it, so read it soon (./scripts/sdlc doctor)"))
+    if args.dry_run:
+        prompt_file = run.dir / "implement.prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        say(ok("\nDry run: nothing was executed."))
+        say(f"  agent command : {agent}" + (f"   (WARNING: {problem})" if problem else ""))
+        handoff_note(cfg, agent)
+        say(f"  prompt        : {rel(prompt_file)}  ({len(prompt.splitlines())} lines, includes prd.md and acceptance.json)")
+        return EXIT_OK
+
+    # 7. the agent writes tests, code, dependencies, config and the contract
+    say(c("\n== agent: implementing ==", "1"))
+    before = snapshot(integ["protected"] + integ["protectedWhileHealing"])
+    guarded_before = snapshot(integ["guarded"])
+    head = git("rev-parse", "HEAD")
+    work_before = work_fingerprint()
+    code = run_agent(cfg, agent, prompt, f"implement-{fid}", run.dir)
+    blocker = agent_blocker(run.dir, f"implement-{fid}", code)
+    if blocker:
+        explain_blocker(agent, blocker)
+        return EXIT_HUMAN
+    if code != 0:
+        say(warn(f"  the agent exited with {code}; verification below decides whether the work is complete"))
+    if git("rev-parse", "HEAD") != head:
+        say(warn("  the agent made git commits: review them (git log), the tool never commits or pushes for you"))
+    violations = changed(before, snapshot(integ["protected"] + integ["protectedWhileHealing"]))
+    if violations:
+        say(bad("\nINTEGRITY VIOLATION: the agent changed files that define what 'correct' means:"))
+        for v in violations:
+            say(bad(f"  - {v}"))
+        say("The spec and the gate config belong to you, not the agent. Revert them (git checkout -- <path>) and run again.")
+        (run.dir / "integrity-violation.md").write_text("\n".join(violations), encoding="utf-8")
+        return EXIT_INTEGRITY
+    guard_changes = changed(guarded_before, snapshot(integ["guarded"]))
+    if guard_changes:
+        say(warn("  the agent changed files that define what is checked (lint, types, tests, contract). Review them: " + ", ".join(guard_changes)))
+    if questions.exists() and questions.read_text(encoding="utf-8").strip():
+        say(bad("\nThe agent could not proceed without answers from you:"))
+        say(questions.read_text(encoding="utf-8").strip())
+        say("\nClarify the PRD / acceptance.json, then run this again.")
+        return EXIT_HUMAN
+
+    # 8. dependencies the agent added are installed even if it forgot to
+    if not ensure_installed(cfg, run):
+        return EXIT_FAIL
+
+    # 9. prove it: verify, and heal with the same agent until green, stuck, or out of budget
+    args.focus = fid
+    result = cmd_loop(cfg, args)
+
+    say(c("\n== what changed (nothing is committed) ==", "1"))
+    say(git("status", "--short") or "(no changes)")
+    if result == EXIT_OK:
+        if work_before is not None and work_fingerprint() == work_before and git("rev-parse", "HEAD") == head:
+            say(warn(f"\n{fid} passes, but this run changed no file: the code that was already here satisfies its spec, so there was nothing to write."))
+            say("If you expected new code, the spec may only describe behaviour that already exists: compare prd.md with the code and add what is missing.")
+        else:
+            say(ok(f"\n{fid} is implemented and verified. Review with `git diff`, then commit and open a PR."))
+        say(f"Evidence: .ai/evidence/latest/report.md")
+    return result
+
+
+def cmd_loop(cfg: dict, args: argparse.Namespace) -> int:
+    max_iter = args.max or cfg["loop"]["maxIterations"]
+    agent = resolve_agent(cfg, args)
+    integ = cfg["integrity"]
+    base_snap = snapshot(integ["protected"] + integ["protectedWhileHealing"])
+    guarded_snap = snapshot(integ["guarded"])
+    previous, same, history = None, 0, []
+    for i in range(1, max_iter + 1):
+        say(c(f"\n######## loop iteration {i}/{max_iter} ########", "1;36"))
+        run, _ = run_verify(cfg, f"loop{i}", args)
+        if summarize(run, cfg):
+            guard_changes = changed(guarded_snap, snapshot(integ["guarded"]))
+            if guard_changes:
+                say(warn("  guarded verification inputs changed during the loop (review them): " + ", ".join(guard_changes)))
+            return EXIT_OK
+        fp = fingerprint(run)
+        same = same + 1 if fp == previous else 1
+        previous = fp
+        history.append(", ".join(x["id"] for x in run.required_failures()))
+        if same >= cfg["loop"]["noProgressLimit"]:
+            say(bad(f"\nNo progress: the same failure repeated {same}x in a row. Stopping so it can be looked at by a human."))
+            return EXIT_STUCK
+        if i == max_iter:
+            say(bad(f"\nBudget exhausted after {max_iter} iterations. Latest report: {rel(run.dir)}/report.md"))
+            return EXIT_FAIL
+        prompt = render_prompt(cfg["agent"]["prompts"]["heal"], {
+            "iteration": i, "maxIterations": max_iter, "failures": failures_markdown(run),
+            "previousAttempts": "\n".join(f"- iteration {n + 1}: {h}" for n, h in enumerate(history[:-1])) or "none",
+            "feature": getattr(args, "focus", None) or args.feature or "(all)", "changedFiles": git("status", "--short") or "(unknown)",
+            "report": f"{rel(run.dir)}/report.md", "context": listing(".ai/context/*.md"),
+        })
+        if not agent:
+            path = run.dir / f"heal-{i}.prompt.md"
+            path.write_text(prompt, encoding="utf-8")
+            say(warn(f"\nNo agent configured. Fix the failures above (prompt for your AI assistant: {rel(path)})."))
+            if sys.stdin.isatty():
+                try:
+                    input("Press Enter to re-verify (Ctrl-C to stop)... ")
+                except (EOFError, KeyboardInterrupt):
+                    return EXIT_HUMAN
+            else:
+                return EXIT_HUMAN
+        else:
+            code = run_agent(cfg, agent, prompt, f"heal-{i}", run.dir)
+            blocker = agent_blocker(run.dir, f"heal-{i}", code)
+            if blocker:
+                explain_blocker(agent, blocker)
+                return EXIT_HUMAN
+            ensure_installed(cfg, run)  # dependencies the agent added while healing
+        now = snapshot(integ["protected"] + integ["protectedWhileHealing"])
+        violations = changed(base_snap, now)
+        if violations:
+            say(bad("\nINTEGRITY VIOLATION: files that define what 'correct' means were modified while healing:"))
+            for v in violations:
+                say(bad(f"  - {v}"))
+            say("Healing must fix the code, not the checks. Revert these changes (git checkout -- <path>) and re-run.")
+            (run.dir / "integrity-violation.md").write_text("\n".join(violations), encoding="utf-8")
+            return EXIT_INTEGRITY
+    return EXIT_FAIL
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def cmd_setup(cfg: dict, args: argparse.Namespace) -> int:
+    run = Run("setup")
+    needed = {step["id"] for step in stale_steps(cfg)}
+    for step in cfg["setup"]:
+        if step.get("trustExisting") and step["id"] not in needed:
+            # an adopted project's own environment: reinstalling over it (npm ci deletes node_modules) is not what "set up" should do
+            say(dim(f"  {step['label']}: already installed, used as it is"))
+            continue
+        if not run_setup_step(step, run):
+            return EXIT_FAIL
+    say(ok("setup complete"))
+    return EXIT_OK
+
+
+def gate_results(run: Run) -> dict:
+    """What each gate did in this run, as recorded in the baseline: the exit code decides, not the (possibly softened) status."""
+    return {
+        i["id"]: {"label": i["label"], "passed": i["exitCode"] == 0, "exitCode": i["exitCode"]}
+        for i in run.items if i["kind"] == "gate"
+    }
+
+
+def cmd_baseline(cfg: dict, args: argparse.Namespace) -> int:
+    """Record which gates pass today (an adopted project's starting line), or lock in gates that have started to pass."""
+    ratchet = ratchet_config(cfg)
+    if not ratchet:
+        say(bad("This project has no baseline: `baseline` is for a repository adopted with `scaffolder adopt`."))
+        return EXIT_USAGE
+    path = ROOT / ratchet["baseline"]
+    existing = load_baseline(cfg)
+    if args.tighten and args.force:
+        die("use either --tighten or --force, not both")
+    if existing is not None and not (args.tighten or args.force):
+        say(warn(f"{rel(path)} already exists."))
+        say("  ./scripts/sdlc baseline --tighten   lock in gates that pass now (it never loosens anything)")
+        say("  ./scripts/sdlc baseline --force     record everything again from scratch: every current failure becomes the new normal")
+        return EXIT_HUMAN
+    if args.tighten and existing is None:
+        say(bad("Nothing to tighten: there is no baseline yet. Run ./scripts/sdlc baseline first."))
+        return EXIT_HUMAN
+
+    run = Run("baseline")
+    if not ensure_installed(cfg, run):
+        return EXIT_FAIL
+    if secrets_baseline_path(cfg) is not None and not args.tighten:
+        n = write_secrets_baseline(cfg)
+        if n:
+            say(warn(f"  {n} possible secret(s) are already in the repository: recorded as known so they do not block you, but they are still there. Review them and rotate anything real."))
+    say(c("\n== baseline: running every gate once ==", "1"))
+    every = argparse.Namespace(stage=None, only=None, keep_going=True)
+    result, _ = run_verify(cfg, "baseline", every, with_facts=False, use_baseline=bool(args.tighten))
+    now = gate_results(result)
+
+    if args.tighten:
+        before = existing["gates"]
+        regressions = sorted(g for g, was in before.items() if was.get("passed") and g in now and not now[g]["passed"])
+        if regressions:
+            say(bad(f"\nNot tightened: these gates passed at the baseline and fail now: {', '.join(regressions)}. Fix them first."))
+            return EXIT_FAIL
+        promoted = sorted(g for g, was in before.items() if not was.get("passed") and g in now and now[g]["passed"])
+        added = sorted(g for g in now if g not in before)
+        for g in promoted + added:
+            before[g] = now[g]
+        if not promoted and not added:
+            say(ok("\nNothing to tighten: no gate that failed at the baseline passes yet."))
+            return EXIT_OK
+        existing["recorded"] = datetime.datetime.now().isoformat(timespec="seconds")
+        path.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        say(ok(f"\nTightened {rel(path)}: " + "; ".join(x for x in (
+            f"now locked as passing: {', '.join(promoted)}" if promoted else "", f"new gates recorded: {', '.join(added)}" if added else "") if x)))
+        say("Commit it.")
+        return EXIT_OK
+
+    data = {"version": 1, "recorded": datetime.datetime.now().isoformat(timespec="seconds"),
+            "git": git_info().get("sha", ""), "gates": now}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    passing = sorted(g for g, r in now.items() if r["passed"])
+    failing = sorted(g for g, r in now.items() if not r["passed"])
+    say("")
+    say(ok(f"Baseline recorded in {rel(path)}: {len(passing)} gate(s) pass, {len(failing)} fail."))
+    if failing:
+        say(warn("These fail today. They are recorded as known: they will show as warnings and will not block, until you fix them and run `baseline --tighten`:"))
+        for g in failing:
+            say(f"  - {g}  ({now[g]['label']})")
+    say(f"What passes now may not fail from here on. Commit .ai/ including {rel(path)}, then use ./scripts/sdlc verify.")
+    return EXIT_OK
+
+
+def cmd_doctor(cfg: dict, args: argparse.Namespace) -> int:
+    needed = {"git": True}
+    if any(s["toolchain"] == "node" for s in cfg["setup"]):
+        needed.update({"node": True, "npm": True})
+    if cfg["runtime"]["mode"] == "docker":
+        needed["docker"] = True
+    for tool in cfg.get("tools", []):  # an adopted project says which programs its gates run (node, pnpm, uv, make, ...)
+        needed[tool] = True
+    for step in cfg["setup"]:
+        for tool in step.get("tools", []):
+            needed[tool] = True
+    bad_count = 0
+    say(f"  {ok('ok  ')}  {'system':12} {describe_platform()}")
+    # the interpreter running this tool is the proof that Python works; `python3` on PATH may be a Windows Store stub
+    say(f"  {ok('ok  ')}  {'python':12} {sys.executable} (Python {sys.version_info[0]}.{sys.version_info[1]}, runs this tool)")
+    for tool, required in needed.items():
+        path = shutil.which(tool)
+        version = ""
+        if path:
+            with contextlib.suppress(Exception):
+                # the resolved path, not the bare name: on Windows `npm` is npm.cmd, which only the PATHEXT-aware lookup finds
+                version = subprocess.run([path, "--version"], capture_output=True, encoding="utf-8", errors="replace", timeout=10).stdout.strip().splitlines()[0]
+        say(f"  {ok('ok  ') if path else bad('MISS')}  {tool:12} {version}")
+        bad_count += 0 if path else 1
+    for step in cfg["setup"]:
+        minimum = step.get("minPython")
+        if not minimum:
+            continue
+        path, ver = find_python(minimum)
+        name = f"python>={minimum}"
+        if path:
+            say(f"  {ok('ok  ')}  {name:12} {path} (Python {ver[0]}.{ver[1]}) for {step['id']}")
+        else:
+            bad_count += 1
+            shown = f"{ver[0]}.{ver[1]}" if ver else "none"
+            say(f"  {bad('MISS')}  {name:12} {step['label']} needs Python >= {minimum}; the newest found is {shown}")
+            for line in install_hints(minimum):
+                say(f"        {line.strip()}")
+    if ratchet_config(cfg):
+        if load_baseline(cfg) is None:
+            say(f"  {warn('note')}  {'baseline':12} not recorded yet: run ./scripts/sdlc baseline once (after setup) and commit .ai/baseline.json")
+        else:
+            say(f"  {ok('ok  ')}  {'baseline':12} {ratchet_config(cfg)['baseline']}")
+    for path, state in context_state(cfg):
+        if state == "missing":
+            say(f"  {warn('note')}  {'context':12} {path}: not drafted yet (./scripts/sdlc onboard)")
+        elif state == "draft":
+            say(f"  {warn('note')}  {'context':12} {path}: still a draft. Read it, correct it, then change its Status line to Reviewed")
+        else:
+            say(f"  {ok('ok  ')}  {'context':12} {path}")
+    agent, source = current_agent(cfg)
+    if not agent:
+        say(f"  {warn('note')}  {'agent':12} none configured: `spec` and `implement` will ask you to choose one (./scripts/sdlc agent)")
+    else:
+        problem = agent_problem(agent, cfg)
+        say(f"  {warn('note') if problem else ok('ok  ')}  {'agent':12} {agent_name(cfg, agent)}" + (f"   ({problem})" if problem else f"   ({source})"))
+    rows = agent_table(cfg)
+    here = [row["id"] for row in rows if row["path"] and not row["command"].startswith(HANDOFF)]
+    apps = [row["id"] for row in rows if row["path"] and row["command"].startswith(HANDOFF)]
+    if here:
+        say(f"  {ok('ok  ')}  {'agents':12} installed here: {', '.join(here)}   (choose with ./scripts/sdlc agent)")
+    else:
+        names = ", ".join(row["id"] for row in rows if not row["command"].startswith(HANDOFF))
+        say(f"  {warn('note')}  {'agents':12} none of {names} is installed: ./scripts/sdlc agent shows how to install one")
+    if apps:
+        say(f"  {ok('ok  ')}  {'desktop apps':12} you can drive: {', '.join(apps)}   (the tool opens one and waits for you; see ./scripts/sdlc agent)")
+    say(f"  {ok('ok  ')}  {'pdf reader':12} {pdf_reader_name()}   (for `spec`; .docx, .md and .txt need nothing)")
+    if cfg.get("design"):
+        renderer = pdf_render_tool()
+        say(f"  {ok('ok  ') if renderer else warn('note')}  {'design':12} PDF pages: " + (renderer[0] if renderer else "no renderer (macOS: brew install poppler; Ubuntu: sudo apt install poppler-utils)")
+            + "; Figma links: " + ("FIGMA_TOKEN is set" if os.environ.get("FIGMA_TOKEN") else "FIGMA_TOKEN is not set") + "   (for `design import`; images need nothing)")
+    say("")
+    say(ok("toolchain ready") if not bad_count else bad(f"{bad_count} required tool(s) missing"))
+    return EXIT_OK if not bad_count else EXIT_FAIL
+
+
+def cmd_gates(cfg: dict, args: argparse.Namespace) -> int:
+    run, _ = run_verify(cfg, "gates", args, with_facts=False)
+    return EXIT_OK if summarize(run, cfg) else EXIT_FAIL
+
+
+def cmd_facts(cfg: dict, args: argparse.Namespace) -> int:
+    run = Run(args.label or "facts")
+    say(c("\n== facts ==", "1"))
+    specs = run_facts(cfg, run, args)
+    run.finish(cfg, specs)
+    return EXIT_OK if summarize(run, cfg) else EXIT_FAIL
+
+
+def cmd_verify(cfg: dict, args: argparse.Namespace) -> int:
+    run, _ = run_verify(cfg, args.label or "verify", args)
+    return EXIT_OK if summarize(run, cfg) else EXIT_FAIL
+
+
+def next_feature_id(cfg: dict) -> str:
+    nums = [int(m.group(1)) for p in (ROOT / cfg["facts"]["specsDir"]).glob("FEAT-*") if (m := re.match(r"FEAT-(\d+)", p.name))]
+    return f"FEAT-{(max(nums) + 1) if nums else 1:03d}"
+
+
+def slugify(s: str) -> str:
+    return re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9]+", "-", s.lower())).strip("-") or "feature"
+
+
+def looks_like_document(arg: str) -> bool:
+    """True when `new` was given a requirements document (requirements.pdf) instead of a feature name (user-login)."""
+    if Path(arg).suffix.lower() in SPEC_SOURCES:
+        return True
+    try:
+        return Path(arg).expanduser().is_file()
+    except OSError:
+        return False
+
+
+def cmd_new(cfg: dict, args: argparse.Namespace) -> int:
+    if looks_like_document(args.slug):
+        # `new` only copies the empty template, so a document would be silently ignored and leave a PRD full of TODO(prd)
+        say(bad(f"`new` takes a feature name, not a document: '{args.slug}' would only create an empty spec and never be read."))
+        say("To draft the spec from the document with your agent:")
+        say(f"  ./scripts/sdlc spec {args.slug}")
+        say("To write the spec yourself, give `new` a short name:")
+        say("  ./scripts/sdlc new user-login")
+        return EXIT_USAGE
+    base = ROOT / cfg["facts"]["specsDir"]
+    slug, title = slugify(args.slug), args.title or args.slug.replace("-", " ").title()
+    existing = [p for p in base.glob("FEAT-*") if p.name.split("-", 2)[2] == slug]
+    if existing:
+        say(f"spec already exists: {rel(existing[0])}")
+        return EXIT_OK
+    fid = next_feature_id(cfg)
+    dest = base / f"{fid}-{slug}"
+    shutil.copytree(base / "_template", dest)
+    for f in dest.iterdir():
+        f.write_text(f.read_text(encoding="utf-8").replace("{{ID}}", fid).replace("{{TITLE}}", title).replace("{{SLUG}}", slug), encoding="utf-8")
+    say(ok(f"created {rel(dest)}/  (edit prd.md + acceptance.json, or run: ./scripts/sdlc feature {fid})"))
+    return EXIT_OK
+
+
+def find_spec(cfg: dict, ref: str) -> Path | None:
+    base = ROOT / cfg["facts"]["specsDir"]
+    for p in sorted(base.glob("FEAT-*")):
+        if ref in (p.name, p.name.split("-", 2)[0] + "-" + p.name.split("-", 2)[1], p.name.split("-", 2)[2]):
+            return p
+    return None
+
+
+def cmd_feature(cfg: dict, args: argparse.Namespace) -> int:
+    agent = resolve_agent(cfg, args)
+    say(c(f"\n=== PRD: {args.name} ===", "1;35"))
+    spec = find_spec(cfg, args.name)
+    if spec is None:
+        if re.fullmatch(r"FEAT-\d+", args.name):
+            die(f"no spec folder for {args.name} under {cfg['facts']['specsDir']}/")
+        cmd_new(cfg, argparse.Namespace(slug=args.name, title=None))
+        spec = find_spec(cfg, slugify(args.name))
+    assert spec is not None
+    fid = spec.name.split("-", 2)[0] + "-" + spec.name.split("-", 2)[1]
+    prd_text = (spec / "prd.md").read_text(encoding="utf-8")
+    if "TODO(prd)" in prd_text:
+        if agent and args.brief:
+            values = {"feature": fid, "specDir": rel(spec), "brief": args.brief}
+            run_agent(cfg, agent, render_prompt(cfg["agent"]["prompts"]["prd"], values), f"prd-{fid}", spec)
+        else:
+            say(warn(f"PRD is a stub: finish {rel(spec)}/prd.md and acceptance.json (skill: .ai/skills/write-prd), then re-run."))
+            say(dim("Tip: configure sdlc.agent.command and pass --brief \"...\" to have the agent draft it."))
+            return EXIT_HUMAN
+    if args.skip_code:
+        say(dim("\n=== CODE: skipped (--skip-code) ==="))
+        say(c(f"\n=== TEST: {fid} ===", "1;35"))
+        args.focus = fid  # the loop verifies EVERYTHING (regressions included); the feature only focuses the agent prompt
+        code = cmd_loop(cfg, args)
+    else:
+        say(c(f"\n=== CODE + TEST: {fid} ===", "1;35"))
+        args.name = fid
+        code = cmd_implement(cfg, args)
+    if code != EXIT_OK or not args.deploy:
+        return code
+    say(c(f"\n=== DEPLOY: {args.deploy} ===", "1;35"))
+    return cmd_deploy(cfg, argparse.Namespace(environment=args.deploy, tag=None))
+
+
+def find_git_bash() -> str | None:
+    """bash.exe that ships with Git for Windows. `bash` on PATH may be WSL's, which cannot read Windows paths."""
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    root = Path(git_exe).resolve().parent.parent  # <Git>\cmd\git.exe -> <Git>
+    for parts in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
+        if (root.joinpath(*parts)).exists():
+            return str(root.joinpath(*parts))
+    return None
+
+
+def cmd_deploy(cfg: dict, args: argparse.Namespace) -> int:
+    envs = {e["name"]: e for e in cfg["deploy"]["environments"]}
+    if args.environment not in envs:
+        die(f"unknown environment '{args.environment}' (choose: {', '.join(envs)})")
+    tag = args.tag or f"sha-{git('rev-parse', '--short=12', 'HEAD') or 'local'}"
+    script = ROOT / cfg["deploy"]["script"]
+    if not script.exists():
+        die("deployment is not configured (cd.enabled=false at generation time)")
+    say(f"deploying {tag} -> {args.environment} (target: {cfg['deploy']['target']})")
+    command = [str(script), args.environment, tag]
+    if IS_WINDOWS:  # the deploy scripts are bash scripts: Windows needs Git for Windows' bash (not the WSL bash.exe)
+        bash = find_git_bash()
+        if bash is None:
+            die("deploying from Windows needs bash: install Git for Windows (https://git-scm.com) or run this from WSL. "
+                "The generated cd.yml workflow deploys from a Linux runner and needs neither.")
+        command = [bash, script.as_posix(), args.environment, tag]
+    code = subprocess.call(command, cwd=str(ROOT))
+    if code != 0:
+        say(bad("deploy script failed; nothing was verified"))
+        return EXIT_FAIL
+    if cfg["deploy"]["target"] == "none":
+        say(warn("deploy target is 'none' (placeholder): nothing was deployed, so there is no live URL to verify."))
+        return EXIT_OK
+    web_url = envs[args.environment]["url"]
+    run = Run(f"deploy-{args.environment}")
+    say(c("\n== post-deploy facts ==", "1"))
+    ns = argparse.Namespace(feature=None, runtime="none", base_url=[f"web={web_url}"], no_runtime=True, provides=[])
+    specs = run_facts(cfg, run, ns)
+    run.finish(cfg, specs)
+    return EXIT_OK if summarize(run, cfg) else EXIT_FAIL
+
+
+SECRET_PATTERNS = [
+    ("AWS access key id", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("Anthropic/OpenAI style API key", re.compile(r"\b(?:sk-ant-|sk-)[A-Za-z0-9_-]{24,}")),
+    ("hard-coded credential", re.compile(r"""(?i)\b(?:api[_-]?key|secret|token|passwd|password)\b['"]?\s*[:=]\s*['"](?![$<{%])[^'"\s]{12,}['"]""")),
+]
+SECRET_SKIP_DIRS = {".git", "node_modules", ".venv", ".next", ".nuxt", ".output", ".dart_tool", "__pycache__", ".ai/evidence"}
+SECRET_SKIP_FILES = {".env.example", "package-lock.json", "docker-compose.yml"}
+# Fake credentials are normal in tests and specs, so the generic keyword heuristic skips them.
+# High-confidence formats (cloud keys, tokens, private keys) are still caught everywhere.
+FIXTURE_PATH = re.compile(r"(^|/)(tests|__tests__)/|^\.ai/specs/")
+SECRET_BAD_NAMES = re.compile(r"(^|/)(\.env|id_rsa|id_ed25519|.*\.pem|.*\.p12|.*\.pfx)$")
+
+
+def scan_secrets() -> list:
+    """Every secret-like finding as (stable key, readable text). The key survives line moves, so a baseline stays valid."""
+    listed = git("ls-files", "-co", "--exclude-standard")
+    if listed:
+        files = [ROOT / f for f in listed.splitlines()]
+    else:
+        files = [p for p in ROOT.rglob("*") if p.is_file() and not (set(p.relative_to(ROOT).parts) & SECRET_SKIP_DIRS)]
+    findings = []
+    for f in files:
+        r = rel(f)
+        if not f.is_file() or any(r.startswith(d + "/") for d in SECRET_SKIP_DIRS) or f.name in SECRET_SKIP_FILES:
+            continue
+        if SECRET_BAD_NAMES.search(r):
+            findings.append((f"{r}|file", f"{r}: file that should never be committed"))
+            continue
+        if f.suffix in (".md", ".png", ".jpg", ".ico", ".zip", ".gz", ".woff2") or f.stat().st_size > 1_000_000:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="strict")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if "sdlc:allow-secret" in line:
+                continue
+            for name, rx in SECRET_PATTERNS:
+                if name == "hard-coded credential" and FIXTURE_PATH.search(r):
+                    continue
+                if rx.search(line):
+                    findings.append((f"{r}|{name}|{hashlib.sha256(line.strip().encode()).hexdigest()[:12]}", f"{r}:{n}: {name}"))
+    return findings
+
+
+def secrets_baseline_path(cfg: dict) -> Path | None:
+    configured = (cfg.get("secrets") or {}).get("baseline")
+    return ROOT / configured if configured else None
+
+
+def load_secrets_baseline(cfg: dict) -> set:
+    path = secrets_baseline_path(cfg)
+    try:
+        return {f["key"] for f in json.loads(path.read_text(encoding="utf-8")).get("findings", [])} if path else set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+
+
+def write_secrets_baseline(cfg: dict) -> int:
+    """Record what is already in the repository, so only NEW secrets fail. The findings stay in the repository: they still need a human."""
+    path = secrets_baseline_path(cfg)
+    found = scan_secrets()
+    path.write_text(json.dumps({"version": 1, "findings": [{"key": k, "where": t} for k, t in sorted(found)]}, indent=2) + "\n", encoding="utf-8")
+    return len(found)
+
+
+def cmd_secrets(cfg: dict, args: argparse.Namespace) -> int:
+    if args.update_baseline:
+        if secrets_baseline_path(cfg) is None:
+            say(bad("This project has no secrets baseline (only adopted projects do)."))
+            return EXIT_USAGE
+        n = write_secrets_baseline(cfg)
+        say(warn(f"{n} possible secret(s) recorded in {rel(secrets_baseline_path(cfg))} as known. They are still in the repository: review them and rotate anything real."))
+        return EXIT_OK
+    found = scan_secrets()
+    known_keys = load_secrets_baseline(cfg)
+    findings = [text for key, text in found if key not in known_keys]
+    known = len(found) - len(findings)
+    if findings:
+        say(bad(f"{len(findings)} possible secret(s):"))
+        for x in findings[:50]:
+            say(f"  - {x}")
+        say("Remove them and rotate anything real. Add '# sdlc:allow-secret' to a line only for a deliberate fake.")
+        return EXIT_FAIL
+    say(ok("no secrets found" if not known else f"no new secrets found ({known} already known from adoption day are in the baseline: review and rotate them)"))
+    return EXIT_OK
+
+
+def cmd_up(cfg: dict, args: argparse.Namespace) -> int:
+    run = Run("up")
+    mode = cfg["runtime"]["mode"]
+    if mode != "docker":
+        die("`up` is for runtime mode 'docker'; for local mode run the services from .ai/sdlc.json yourself")
+    code = run_shell(cfg["runtime"]["docker"]["up"], ROOT, run.logs / "up.log", env=os.environ.copy(), timeout=1500)
+    say(ok("stack is up") if code == 0 else bad(tail_lines(run.logs / "up.log", 40)))
+    return EXIT_OK if code == 0 else EXIT_FAIL
+
+
+def cmd_down(cfg: dict, args: argparse.Namespace) -> int:
+    run = Run("down")
+    code = run_shell(cfg["runtime"]["docker"]["down"], ROOT, run.logs / "down.log", env=os.environ.copy(), timeout=300)
+    return EXIT_OK if code == 0 else EXIT_FAIL
+
+
+def cmd_report(cfg: dict, args: argparse.Namespace) -> int:
+    path = EVIDENCE / "latest" / "report.md"
+    if not path.exists():
+        die("no report yet: run ./scripts/sdlc verify", EXIT_FAIL)
+    say(path.read_text(encoding="utf-8"))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- design
+#
+# The design contract. .ai/design/tokens.json is the source of every colour, space, radius and type size; the stylesheet
+# (web) or Dart file (mobile) of each component is GENERATED from it by `design sync`. `design check` is the gate: the
+# tokens are valid, what is generated is current, no screen hard-codes a design value, and no stylesheet uses a variable
+# that nothing defines. The generators mirror src/engine/design.ts of the scaffolder, which writes the first files; its
+# tests run both on the same tokens and require the same bytes, so change one only together with the other.
+
+DESIGN_TYPES = ("color", "dimension", "fontFamily", "fontWeight")
+DESIGN_REQUIRED_COLORS = ("accent", "bg", "border", "card", "danger", "fg", "muted")
+DESIGN_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+DESIGN_HEX = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+DESIGN_DIMENSION = re.compile(r"(-?[0-9]+(?:\.[0-9]+)?)(px|rem|em)")
+DESIGN_CSS_HEADER = "/* GENERATED from .ai/design/tokens.json by `./scripts/sdlc design sync`. Do not edit: change the tokens, then sync. */"
+DESIGN_DART_HEADER = "\n".join([
+    "// GENERATED from .ai/design/tokens.json by `./scripts/sdlc design sync`.",
+    "// Do not edit: change the tokens, then sync. Not formatted on purpose (the formatter skips what is between the markers).",
+    "// dart format off",
+])
+DART_RESERVED = set((
+    "abstract as assert async await break case catch class const continue covariant default deferred do dynamic else enum export "
+    "extends extension external factory false final finally for get if implements import in interface is late library mixin new "
+    "null of on operator part required rethrow return sealed set static super switch this throw true try typedef var void while with yield"
+).split(" "))
+
+
+def design_value(kind: str, raw, label: str, problems: list):
+    if kind == "color":
+        if isinstance(raw, str) and DESIGN_HEX.fullmatch(raw):
+            return raw.lower()
+        problems.append(f"{label}: a colour is written #rrggbb or #rrggbbaa")
+    elif kind == "dimension":
+        if isinstance(raw, str) and DESIGN_DIMENSION.fullmatch(raw):
+            return raw
+        problems.append(f'{label}: a dimension is a number and a unit (px, rem or em), such as "1.5rem"')
+    elif kind == "fontFamily":
+        if isinstance(raw, str) and raw.strip() and not re.search(r"[;{}\r\n]|/\*", raw):
+            return raw.strip()
+        problems.append(f"{label}: a font family is a non-empty font stack on one line")
+    else:
+        n = None
+        if isinstance(raw, bool):
+            n = None
+        elif isinstance(raw, int):
+            n = raw
+        elif isinstance(raw, float) and raw.is_integer():
+            n = int(raw)
+        elif isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw):
+            n = int(raw)
+        if n is not None and 100 <= n <= 900 and n % 100 == 0:
+            return str(n)
+        problems.append(f"{label}: a font weight is 100, 200, ... 900")
+    return None
+
+
+def design_in_dart(token: dict) -> bool:
+    """The mobile app has no `em` (it is relative to a font size that is not known here), so such a dimension stays on the web."""
+    return token["type"] != "dimension" or DESIGN_DIMENSION.fullmatch(token["value"]).group(2) != "em"
+
+
+def design_css_name(path: list) -> str:
+    return "--" + "-".join(path)
+
+
+def design_camel(parts: list) -> str:
+    words = "-".join(parts).split("-")
+    return "".join(w if i == 0 else w[:1].upper() + w[1:] for i, w in enumerate(words))
+
+
+def design_dart_name(token: dict) -> str:
+    return design_camel(token["path"][1:] if token["type"] == "color" else token["path"])
+
+
+def design_read(tree) -> tuple:
+    """Validate a tokens file and flatten it into tokens in the canonical order: (tokens, problems)."""
+    tokens: list = []
+    problems: list = []
+    if not isinstance(tree, dict):
+        return tokens, ["the file must hold one JSON object"]
+
+    def walk(node, path: list, inherited) -> None:
+        here = ".".join(path)
+        if not isinstance(node, dict):
+            problems.append(f"{here}: expected a group or a token")
+            return
+        kind = node.get("$type", inherited)
+        if "$value" in node:
+            if any(not k.startswith("$") for k in node):
+                problems.append(f"{here}: a token cannot also hold other tokens")
+                return
+            if kind not in DESIGN_TYPES:
+                problems.append(f"{here}: needs a $type of {', '.join(DESIGN_TYPES)}")
+                return
+            value = design_value(kind, node["$value"], here, problems)
+            dark = None
+            ext = node.get("$extensions")
+            ext = ext.get("scaffolder") if isinstance(ext, dict) else None
+            ext = ext if isinstance(ext, dict) else {}
+            if "dark" in ext:
+                if kind != "color":
+                    problems.append(f"{here}: only a colour has a dark value")
+                else:
+                    dark = design_value("color", ext["dark"], f"{here} (dark)", problems)
+            if value is not None:
+                tokens.append({"path": path, "type": kind, "value": value, "dark": dark})
+            return
+        for key, child in node.items():
+            if key.startswith("$"):
+                continue
+            if not DESIGN_NAME.fullmatch(key):
+                problems.append(f"{here + '.' if here else ''}{key}: names use lowercase letters, digits and dashes")
+                continue
+            walk(child, path + [key], kind)
+
+    walk(tree, [], None)
+    tokens.sort(key=lambda t: t["path"])
+    css: dict = {}
+    dart: dict = {}
+    for t in tokens:
+        here = ".".join(t["path"])
+        name = design_css_name(t["path"])
+        if name in css:
+            problems.append(f"{here}: becomes {name}, which {css[name]} already is")
+        css[name] = here
+        if design_in_dart(t) and t["type"] != "fontFamily":
+            key = ("color:" if t["type"] == "color" else "") + design_dart_name(t)
+            if key in dart:
+                problems.append(f"{here}: becomes the Dart name {design_dart_name(t)}, which {dart[key]} already is")
+            dart[key] = here
+            if t["type"] == "color" and design_dart_name(t) in DART_RESERVED:
+                problems.append(f"{here}: {design_dart_name(t)} is a Dart reserved word")
+    for name in DESIGN_REQUIRED_COLORS:
+        if not any(t["type"] == "color" and ".".join(t["path"]) == f"color.{name}" for t in tokens):
+            problems.append(f"color.{name}: required (the themes use it)")
+    return tokens, problems
+
+
+def design_render_css(tokens: list) -> str:
+    lines = [DESIGN_CSS_HEADER, ":root {"] + [f"  {design_css_name(t['path'])}: {t['value']};" for t in tokens] + ["}"]
+    dark = [t for t in tokens if t["dark"] is not None and t["dark"] != t["value"]]
+    if dark:
+        lines += ["", "@media (prefers-color-scheme: dark) {", "  :root {"]
+        lines += [f"    {design_css_name(t['path'])}: {t['dark']};" for t in dark]
+        lines += ["  }", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def design_scaled(amount: str, factor: int) -> str:
+    """`amount` times `factor` as a short decimal, with integer arithmetic so every language prints the same digits."""
+    m = re.fullmatch(r"(-?)([0-9]+)(?:\.([0-9]+))?", amount)
+    sign, frac = m.group(1), m.group(3) or ""
+    digits = str(int(m.group(2) + frac) * factor).rjust(len(frac) + 1, "0")
+    whole = digits[:-len(frac)] if frac else digits
+    rest = digits[-len(frac):].rstrip("0") if frac else ""
+    out = whole + ("." + rest if rest else "")
+    return "0" if out == "0" else sign + out
+
+
+def design_dart_dimension(value: str) -> str:
+    m = DESIGN_DIMENSION.fullmatch(value)
+    return design_scaled(m.group(1), 16 if m.group(2) == "rem" else 1)
+
+
+def design_dart_colour(hex_value: str) -> str:
+    h = hex_value[1:].upper()
+    return "0x" + ("FF" if len(h) == 6 else h[6:]) + h[:6]
+
+
+def design_render_dart(tokens: list) -> str:
+    colours = [t for t in tokens if t["type"] == "color"]
+    numbers = [t for t in tokens if t["type"] == "dimension" and design_in_dart(t)]
+    weights = [t for t in tokens if t["type"] == "fontWeight"]
+
+    def block(name: str, pick) -> list:
+        return [f"  static const TokenColors {name} = TokenColors("] + [
+            f"    {design_dart_name(t)}: Color({design_dart_colour(pick(t))})," for t in colours] + ["  );"]
+
+    lines = [DESIGN_DART_HEADER, "import 'dart:ui' show Color, FontWeight;", "", "/// The colours of one theme.", "class TokenColors {", "  const TokenColors({"]
+    lines += [f"    required this.{design_dart_name(t)}," for t in colours]
+    lines += ["  });", ""] + [f"  final Color {design_dart_name(t)};" for t in colours] + ["}", ""]
+    lines += ["/// Every design token the app can use, by name.", "abstract final class Tokens {"]
+    lines += block("light", lambda t: t["value"]) + [""] + block("dark", lambda t: t["dark"] or t["value"])
+    lines += ([""] if numbers else []) + [f"  static const double {design_dart_name(t)} = {design_dart_dimension(t['value'])};" for t in numbers]
+    lines += ([""] if weights else []) + [f"  static const FontWeight {design_dart_name(t)} = FontWeight.w{t['value']};" for t in weights]
+    lines += ["}", "// dart format on"]
+    return "\n".join(lines) + "\n"
+
+
+def design_render(target: str, tokens: list) -> str:
+    return design_render_css(tokens) if target == "css" else design_render_dart(tokens)
+
+
+def design_load(design: dict) -> tuple:
+    path = ROOT / design["tokens"]
+    try:
+        tree = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return [], [f"{design['tokens']} is missing"]
+    except ValueError as e:
+        return [], [f"{design['tokens']} is not valid JSON: {e}"]
+    return design_read(tree)
+
+
+def design_on_disk(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    except OSError:
+        return None
+
+
+# What counts as a hard-coded design value. A line (or, for Dart, a statement) carrying `design:allow` is skipped: say why next to it.
+DESIGN_SKIP_PARTS = {"node_modules", ".next", ".nuxt", ".output", ".dart_tool", "__tests__", "__mocks__", "test", "tests", "build", "coverage"}
+DESIGN_SKIP_NAME = re.compile(r"\.(?:test|spec)\.[A-Za-z]+")
+DESIGN_HEX_USE = re.compile(r"(?<![\w&/.])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?!\w)")
+DESIGN_COLOR_FN = re.compile(r"(?<![\w.-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(\s*(?!var\()")
+DESIGN_NAMED_COLOR = re.compile(
+    r"(?<![\w-])(?:color|background-color|border(?:-(?:top|right|bottom|left))?-color|outline-color|fill|stroke|caret-color)"
+    r"\s*:\s*([A-Za-z]+)\b(?!\s*\()")
+DESIGN_NAMED_OK = {"inherit", "initial", "unset", "revert", "transparent", "currentcolor", "none", "auto", "normal"}
+DESIGN_PROP = (
+    r"(?:margin|padding|gap|row-gap|column-gap|font-size|border-radius|border-(?:top|bottom)-(?:left|right)-radius"
+    r"|rowGap|columnGap|fontSize|borderRadius|border(?:Top|Bottom)(?:Left|Right)Radius)"
+    r"(?:-(?:top|right|bottom|left|inline|block|start|end)|(?:Top|Right|Bottom|Left|Inline|Block))*")
+DESIGN_RAW_LENGTH = re.compile(
+    r"(?<![\w-])" + DESIGN_PROP + r"\s*:\s*[^;{}]*?(?<![\w.#-])(?!0+(?:\.0+)?(?:px|rem|em|pt)\b)-?[0-9]*\.?[0-9]+(?:px|rem|em|pt)\b")
+DESIGN_VAR_USE = re.compile(r"var\(\s*(--[A-Za-z0-9_-]+)")
+DESIGN_VAR_DECL = re.compile(r"(?<![\w-])(--[A-Za-z0-9_-]+)\s*:")
+DART_NUM = r"(?<![\w.$])(?!0+(?:\.0+)?(?![\w.]))[0-9]+(?:\.[0-9]+)?(?![\w.])"
+DART_COLOR = re.compile(r"\bColor\(\s*0x|\bColor\.from(?:ARGB|RGBO)\(|\bColors\.(?!transparent\b)[A-Za-z]\w*")
+DART_SPACING = [
+    (re.compile(r"EdgeInsets\.[A-Za-z]+\(([^()]*)\)"), "spacing"),
+    (re.compile(r"SizedBox(?:\.[A-Za-z]+)?\([^()]*?\b(?:width|height|dimension)\s*:\s*([^,()]*)"), "spacing"),
+    (re.compile(r"(?:Border)?Radius\.circular\(([^()]*)\)"), "radius"),
+    (re.compile(r"\bfontSize\s*:\s*([^,()\n]+)"), "type size"),
+]
+DESIGN_HINT = {"spacing": "a space token", "radius": "a radius token", "type size": "a font-size token"}
+
+
+def design_files(scan: dict) -> list:
+    root = ROOT / scan["root"]
+    found = []
+    for p in sorted(root.rglob("*")) if root.is_dir() else []:
+        parts = set(p.relative_to(ROOT).parts)
+        if p.is_file() and p.suffix in scan["extensions"] and not (parts & DESIGN_SKIP_PARTS) and not DESIGN_SKIP_NAME.search(p.name):
+            found.append(p)
+    return found
+
+
+def design_scan_web(path: Path, text: str, declared: set, used: list) -> list:
+    problems = []
+    in_style = path.suffix == ".css"
+    for n, raw in enumerate(text.splitlines(), 1):
+        if path.suffix == ".vue":
+            if "<style" in raw:
+                in_style = True
+            if "</style>" in raw:
+                in_style = False
+        declared.update(DESIGN_VAR_DECL.findall(raw))
+        line = re.sub(r"/\*.*?\*/", "", raw)
+        if "design:allow" in raw:
+            continue
+        where = f"{rel(path)}:{n}"
+        for m in DESIGN_HEX_USE.finditer(line):
+            problems.append(f"{where}: the colour {m.group(0)} is hard-coded: use a colour token, var(--color-...)")
+        for m in DESIGN_COLOR_FN.finditer(line):
+            problems.append(f"{where}: a colour function ({m.group(0).strip()}) is hard-coded: use a colour token, var(--color-...)")
+        if in_style:
+            for m in DESIGN_NAMED_COLOR.finditer(line):
+                if m.group(1).lower() not in DESIGN_NAMED_OK:
+                    problems.append(f"{where}: the colour name {m.group(1)} is hard-coded: use a colour token, var(--color-...)")
+        for m in DESIGN_RAW_LENGTH.finditer(line):
+            problems.append(f"{where}: a length is hard-coded in `{m.group(0).strip()}`: use a space, radius or font-size token")
+        used.extend((where, v) for v in DESIGN_VAR_USE.findall(line))
+    return problems
+
+
+def design_scan_dart(path: Path, text: str) -> list:
+    problems = []
+
+    def at(pos: int) -> tuple:
+        n = text.count("\n", 0, pos) + 1
+        return n, text.split("\n")[n - 1]
+
+    for m in DART_COLOR.finditer(text):
+        n, line = at(m.start())
+        if "design:allow" not in line:
+            problems.append(f"{rel(path)}:{n}: a colour is hard-coded ({m.group(0).strip()}): use the theme's colours, which come from the tokens")
+    for rx, what in DART_SPACING:
+        for m in rx.finditer(text):
+            n, line = at(m.start())
+            if "design:allow" not in line and "design:allow" not in m.group(0) and re.search(DART_NUM, m.group(1)):
+                problems.append(f"{rel(path)}:{n}: a {what} is hard-coded in `{' '.join(m.group(0).split())}`: use {DESIGN_HINT[what]} from Tokens")
+    return problems
+
+
+def design_check(design: dict, tokens: list) -> tuple:
+    """Everything the gate checks: (problems, how many files were read)."""
+    problems: list = []
+    for out in design["outputs"]:
+        expected = design_render(out["target"], tokens)
+        actual = design_on_disk(ROOT / out["path"])
+        if actual is None:
+            problems.append(f"{out['path']} is missing: run ./scripts/sdlc design sync")
+        elif actual != expected:
+            problems.append(f"{out['path']} is not what {design['tokens']} produces: run ./scripts/sdlc design sync (and never edit a generated file)")
+    skip = {out["path"] for out in design["outputs"]}
+    declared = {design_css_name(t["path"]) for t in tokens}
+    used: list = []
+    read = 0
+    for scan in design["scan"]:
+        for path in design_files(scan):
+            if rel(path) in skip:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            read += 1
+            problems += design_scan_web(path, text, declared, used) if scan["kind"] == "web" else design_scan_dart(path, text)
+    for where, name in used:
+        if name not in declared:
+            problems.append(f"{where}: var({name}) is not defined by any token: add the token to {design['tokens']}, or use one that exists")
+    return problems, read
+
+
+# --------------------------------------------------------------------------- design import
+#
+# A design arrives as a picture (PNG, JPEG, WebP, GIF), a PDF or a Figma link. `design import` turns each into reference
+# images plus a manifest (references.json: what each file is, where it came from, its size and sha256), so that an agent builds
+# from the pictures, the text that is IN the design is copied instead of retyped, and no reference changes unnoticed.
+# Nothing here reads a design's meaning: the tokens and the PRD's UI & design section stay a person's (or a reviewed agent's) work.
+
+REF_MANIFEST = "references.json"
+REF_PROJECT_DIR = ".ai/design/references"
+REF_MAX_BYTES = 15 * 1024 * 1024
+REF_MAX_PAGES = 20
+REF_MAX_FRAMES = 20
+FIGMA_DEFAULT_API = "https://api.figma.com"
+FIGMA_MAX_RESPONSE = 40 * 1024 * 1024
+FIGMA_FRAME_TYPES = ("FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE", "GROUP")
+FIGMA_URL = re.compile(r"https://(?:www\.)?figma\.com/(?:design|file|proto|board|make|slides)/([A-Za-z0-9]+)(?:/branch/([A-Za-z0-9]+))?(?:/|$|\?)")
+FIGMA_NODE = re.compile(r"[A-Za-z0-9:;_-]{1,80}")
+
+
+def image_info(data: bytes):
+    """(format, width, height) of a PNG, JPEG, WebP or GIF, read from its header; None for anything else."""
+    found = None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24 and data[12:16] == b"IHDR":
+        found = ("png", int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
+    elif data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        found = ("gif", int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little"))
+    elif data[:3] == b"\xff\xd8\xff":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker == 0xFF:
+                i += 1
+            elif marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+                i += 2
+            elif marker == 0xD9:
+                break
+            elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                found = ("jpeg", int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big"))
+                break
+            else:
+                i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        kind = data[12:16]
+        if kind == b"VP8X":
+            found = ("webp", 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little"))
+        elif kind == b"VP8 ":
+            found = ("webp", int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF)
+        elif kind == b"VP8L":
+            bits = int.from_bytes(data[21:25], "little")
+            found = ("webp", 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF))
+    return found if found and found[1] > 0 and found[2] > 0 else None
+
+
+def ref_slug(text: str, fallback: str = "design") -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60].strip("-") or fallback
+
+
+def ref_load(directory: Path) -> dict:
+    try:
+        data = json.loads((directory / REF_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("references"), list):
+        data = {"version": 1, "references": []}
+    return data
+
+
+def ref_save(directory: Path, manifest: dict) -> None:
+    manifest["references"].sort(key=lambda r: r["file"])
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / REF_MANIFEST, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+
+def ref_forget(directory: Path, manifest: dict, source: str) -> None:
+    """Drop what an earlier import of the same source wrote (a re-import must not leave pages that are gone)."""
+    for r in [r for r in manifest["references"] if r.get("source") == source]:
+        with contextlib.suppress(OSError):
+            (directory / r["file"]).unlink()
+    manifest["references"] = [r for r in manifest["references"] if r.get("source") != source]
+
+
+def ref_put(directory: Path, manifest: dict, file: str, data: bytes, entry: dict) -> dict:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / file).write_bytes(data)
+    full = {"file": file, **entry, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    manifest["references"] = [r for r in manifest["references"] if r.get("file") != file] + [full]
+    return full
+
+
+def ref_describe(r: dict) -> str:
+    size = f"{r['width']}x{r['height']}" if r.get("width") else f"{r.get('bytes', 0)} bytes"
+    kinds = {"image": "image", "pdf-page": f"page {r.get('page')} of {r.get('source')}", "figma-frame": f"Figma frame \"{(r.get('figma') or {}).get('name', '')}\"",
+             "text": f"the text of {r.get('of', 'the design')}"}
+    return f"{kinds.get(r.get('kind'), r.get('kind', 'file'))}, {size}"
+
+
+def design_references_text(spec_dir: Path, pending: list | None = None) -> str:
+    """What the agent is told about the design pictures of a feature (and the project's style guide)."""
+    lines: list = []
+    for label, directory in (("this feature", spec_dir / "design"), ("the project's style guide", ROOT / REF_PROJECT_DIR)):
+        for r in ref_load(directory)["references"]:
+            if isinstance(r, dict) and r.get("file"):
+                lines.append(f"- `{rel(directory / r['file'])}` ({label}): {ref_describe(r)}")
+                census = r.get("census") or {}
+                if census.get("colors"):
+                    lines.append("  colours used, by how often: " + ", ".join(f"{v} x{n}" for v, n in census["colors"][:8]))
+                if census.get("fontSizes"):
+                    lines.append("  type sizes used: " + ", ".join(f"{v} x{n}" for v, n in census["fontSizes"][:6]))
+    if pending and not lines:
+        return "None imported yet, but this run imports them first: " + ", ".join(pending) + "."
+    if not lines:
+        return "None imported: the requirements and the PRD are the only brief (`./scripts/sdlc design import <pdf, image or Figma link> --feature FEAT-xxx`, or `spec <document> --design <file or link>`, adds pictures)."
+    return ("Pictures of the design. Open every image and look at it (say in your final message if you cannot view images). "
+            "A `.txt` file is the exact text found in the design: copy from it, do not retype.\n" + "\n".join(lines))
+
+
+def image_import(path: Path, directory: Path, manifest: dict, name: str) -> list:
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        die(f"cannot read {path}: {e}", EXIT_FAIL)
+    if len(data) > REF_MAX_BYTES:
+        die(f"{path.name} is {len(data) // (1024 * 1024)} MB: the limit is {REF_MAX_BYTES // (1024 * 1024)} MB (export it smaller)", EXIT_FAIL)
+    info = image_info(data)
+    if info is None:
+        die(f"{path.name} is not a PNG, JPEG, WebP or GIF image", EXIT_FAIL)
+    ref_forget(directory, manifest, path.name)
+    file = f"{name or ref_slug(path.stem)}.{'jpg' if info[0] == 'jpeg' else info[0]}"
+    return [ref_put(directory, manifest, file, data, {"kind": "image", "source": path.name, "width": info[1], "height": info[2]})]
+
+
+def pdf_render_tool():
+    path = shutil.which("pdftoppm")
+    if path:
+        return "pdftoppm", path
+    path = shutil.which("sips") if sys.platform == "darwin" else None
+    return ("sips", path) if path else None
+
+
+def pdf_pages(spec: str) -> tuple:
+    m = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", spec or "")
+    first = int(m.group(1)) if m else 0
+    last = int(m.group(2) or m.group(1)) if m else 0
+    if not m or first < 1 or last < first:
+        die(f"--pages is a page or a range such as 3 or 2-5, not {spec!r}", EXIT_USAGE)
+    if last - first + 1 > REF_MAX_PAGES:
+        die(f"at most {REF_MAX_PAGES} pages at a time: use --pages {first}-{first + REF_MAX_PAGES - 1}, then the next range", EXIT_USAGE)
+    return first, last
+
+
+def pdf_design_text(path: Path) -> tuple:
+    """The text of a design PDF: (text, how) or (None, ""). Short copy is normal here, so the bar is lower than for a requirements document."""
+    for how, fn in (("pdftotext", pdf_text_poppler), ("pypdf", pdf_text_pypdf), ("mutool", pdf_text_mutool)):
+        text = fn(path)
+        if text and re.search(r"[A-Za-z0-9]{2,}", text):
+            return re.sub(r"\n{3,}", "\n\n", text.replace("\f", "\n")).strip(), how
+    return None, ""
+
+
+def pdf_import(path: Path, directory: Path, manifest: dict, name: str, pages: str, dpi: int) -> list:
+    if not 72 <= dpi <= 300:
+        die("--dpi is between 72 and 300", EXIT_USAGE)
+    first, last = pdf_pages(pages or f"1-{REF_MAX_PAGES}")
+    tool = pdf_render_tool()
+    if tool is None:
+        die("no PDF renderer found. Install poppler (macOS: brew install poppler; Ubuntu: sudo apt install poppler-utils; Windows: scoop install poppler "
+            "or choco install poppler), then run this again. Or export the pages as PNG images and import those.", EXIT_FAIL)
+    import tempfile
+    base = name or ref_slug(path.stem)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        if tool[0] == "pdftoppm":
+            cmd = [tool[1], "-png", "-r", str(dpi), "-f", str(first), "-l", str(last), str(path), str(out / "page")]
+        else:
+            if pages and (first, last) != (1, 1):
+                die("without poppler only the first page can be rendered (macOS sips, at 72 dpi). Install poppler (brew install poppler) for other pages.", EXIT_FAIL)
+            say(warn("  note: rendering with macOS sips: the first page only, at 72 dpi. Install poppler (brew install poppler) for every page and a sharper picture."))
+            cmd = [tool[1], "-s", "format", "png", str(path), "--out", str(out / "page-1.png")]
+        try:
+            done = subprocess.run(cmd, capture_output=True, timeout=240)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            die(f"the PDF renderer {tool[0]} did not run: {e}", EXIT_FAIL)
+        if done.returncode != 0:
+            die(f"{tool[0]} could not render {path.name} (is it protected or damaged?): {(done.stderr or done.stdout).decode('utf-8', 'replace').strip()[-300:]}", EXIT_FAIL)
+        rendered = sorted((int(m.group(1)), p) for p in out.glob("page-*.png") for m in [re.fullmatch(r"page-([0-9]+)\.png", p.name)] if m)
+        if not rendered:
+            die(f"{tool[0]} produced no pages: does {path.name} have page {first}?", EXIT_FAIL)
+        ref_forget(directory, manifest, path.name)
+        made = []
+        for number, png in rendered:
+            data = png.read_bytes()
+            info = image_info(data)
+            if info is None or len(data) > REF_MAX_BYTES:
+                die(f"page {number} of {path.name} did not render to a usable image (try a lower --dpi)", EXIT_FAIL)
+            made.append(ref_put(directory, manifest, f"{base}-p{number}.png", data, {"kind": "pdf-page", "source": path.name, "page": number, "width": info[1], "height": info[2], "dpi": dpi if tool[0] == "pdftoppm" else 72}))
+    text, how = pdf_design_text(path)
+    if text:
+        made.append(ref_put(directory, manifest, f"{base}.txt", (text + "\n").encode("utf-8"), {"kind": "text", "source": path.name, "of": path.name, "extractedWith": how}))
+    if len(rendered) == last - first + 1 and last - first + 1 == REF_MAX_PAGES and not pages:
+        say(warn(f"  note: stopped at {REF_MAX_PAGES} pages. Import the rest with --pages {last + 1}-{last + REF_MAX_PAGES}."))
+    return made
+
+
+class FigmaError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def figma_api_base() -> str:
+    override = os.environ.get("SDLC_FIGMA_API", "")
+    # Only a loopback address may stand in for Figma (the tests' fake server): a token is never sent to anywhere else.
+    return override if re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]+", override) else FIGMA_DEFAULT_API
+
+
+def figma_fetch(url: str, token, limit: int) -> bytes:
+    headers = {"User-Agent": "sdlc-design-import"}
+    if token:
+        headers["X-Figma-Token"] = token
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as resp:
+            data = resp.read(limit + 1)
+    except urllib.error.HTTPError as e:
+        h = e.headers
+        if e.code == 429:
+            wait = h.get("Retry-After", "?")
+            raise FigmaError(429, f"Figma is rate-limiting this token (429): try again in {wait} seconds. Plan {h.get('X-Figma-Plan-Tier', '?')}, seat limit {h.get('X-Figma-Rate-Limit-Type', '?')}"
+                             + (f". Upgrade: {h.get('X-Figma-Upgrade-Link')}" if h.get("X-Figma-Upgrade-Link") else "") + ". An import makes two requests; a view-only seat gets very few per month.") from None
+        if e.code == 403:
+            raise FigmaError(403, "Figma refused the token (403): it may be expired, lack the file_content:read scope, or have no access to this file") from None
+        if e.code == 404:
+            raise FigmaError(404, "Figma has no such file (404), or this token cannot see it") from None
+        raise FigmaError(e.code, f"Figma answered HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise FigmaError(0, f"could not reach Figma: {getattr(e, 'reason', e)}") from None
+    if len(data) > limit:
+        raise FigmaError(0, f"the answer is larger than {limit // (1024 * 1024)} MB: link a single frame instead of a whole page")
+    return data
+
+
+def figma_get(path: str, token: str) -> dict:
+    try:
+        data = json.loads(figma_fetch(figma_api_base() + path, token, FIGMA_MAX_RESPONSE).decode("utf-8"))
+    except ValueError:
+        raise FigmaError(0, "Figma's answer was not JSON") from None
+    if not isinstance(data, dict):
+        raise FigmaError(0, "Figma's answer was not what the API documents")
+    return data
+
+
+def figma_parse(url: str) -> tuple:
+    """(file key, node ids in the API's form 1:2, whichever form the link or --node uses)."""
+    m = FIGMA_URL.match(url)
+    if not m:
+        die("that is not a Figma file link (https://www.figma.com/design/<key>/<name>?node-id=...)", EXIT_USAGE)
+    ids = []
+    for value in urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("node-id", []):
+        ids.append(figma_node_id(value))
+    return m.group(2) or m.group(1), ids
+
+
+def figma_node_id(value: str) -> str:
+    value = urllib.parse.unquote(value).strip()
+    value = value.replace("-", ":") if re.fullmatch(r"[0-9]+-[0-9]+", value) else value
+    if not FIGMA_NODE.fullmatch(value):
+        die(f"{value!r} is not a Figma node id (1:2, or 1-2 as it appears in a link)", EXIT_USAGE)
+    return value
+
+
+def figma_hex(color: dict, opacity: float):
+    try:
+        alpha = float(color.get("a", 1)) * opacity
+        rgb = [max(0, min(255, round(float(color[k]) * 255))) for k in "rgb"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    out = "#" + "".join(f"{v:02x}" for v in rgb)
+    return out if alpha >= 0.995 else out + f"{max(0, min(255, round(alpha * 255))):02x}"
+
+
+def figma_number(value):
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if f == int(f) else round(f, 2)
+
+
+def figma_census(root: dict) -> tuple:
+    """(texts in reading order, what the frame uses: colours, type sizes, weights, families, radii and spacing, by count)."""
+    texts: list = []
+    counts: dict = {k: {} for k in ("colors", "fontSizes", "fontWeights", "fontFamilies", "radii", "spacing")}
+
+    def bump(kind: str, value) -> None:
+        if value is not None and value != 0 and value != "":
+            counts[kind][value] = counts[kind].get(value, 0) + 1
+
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict) or node.get("visible") is False:
+            continue
+        for key in ("fills", "strokes"):
+            for paint in node.get(key) or []:
+                if isinstance(paint, dict) and paint.get("type") == "SOLID" and paint.get("visible", True) is not False:
+                    try:
+                        bump("colors", figma_hex(paint.get("color") or {}, float(paint.get("opacity", 1))))
+                    except (TypeError, ValueError):
+                        pass
+        if node.get("type") == "TEXT" and isinstance(node.get("characters"), str):
+            box = node.get("absoluteBoundingBox") or {}
+            texts.append((round((figma_number(box.get("y")) or 0) / 12), figma_number(box.get("x")) or 0, " ".join(node["characters"].split())))
+            style = node.get("style") or {}
+            bump("fontSizes", figma_number(style.get("fontSize")))
+            bump("fontWeights", figma_number(style.get("fontWeight")))
+            bump("fontFamilies", style.get("fontFamily") if isinstance(style.get("fontFamily"), str) else None)
+        radii = node.get("rectangleCornerRadii") if isinstance(node.get("rectangleCornerRadii"), list) else [node.get("cornerRadius")]
+        for r in radii:
+            bump("radii", figma_number(r))
+        if node.get("layoutMode") in ("HORIZONTAL", "VERTICAL"):
+            bump("spacing", figma_number(node.get("itemSpacing")))
+        for side in ("paddingLeft", "paddingRight", "paddingTop", "paddingBottom"):
+            bump("spacing", figma_number(node.get(side)))
+        stack.extend(reversed([c for c in node.get("children") or [] if isinstance(c, dict)]))
+    ordered = [t[2] for t in sorted(texts, key=lambda t: (t[0], t[1])) if t[2]]
+    census = {}
+    for kind, seen in counts.items():
+        top = sorted(seen.items(), key=lambda kv: (-kv[1], str(kv[0])))[:12]
+        if top:
+            census[kind] = [[value, n] for value, n in top]
+    return ordered, census
+
+
+def figma_targets(docs: dict, ids: list) -> list:
+    """The nodes to export: every requested frame, and the frames of a requested page or section."""
+    out: list = []
+    for nid in ids:
+        node = (docs.get(nid) or {}).get("document") if isinstance(docs.get(nid), dict) else None
+        if not isinstance(node, dict):
+            die(f"Figma has no node {nid} in this file, or this token cannot see it", EXIT_FAIL)
+        if node.get("type") in ("CANVAS", "SECTION"):
+            out += [c for c in node.get("children") or [] if isinstance(c, dict) and c.get("type") in FIGMA_FRAME_TYPES and c.get("id")]
+        elif node.get("id"):
+            out.append(node)
+    return out
+
+
+def figma_listing(key: str, token: str) -> None:
+    data = figma_get(f"/v1/files/{urllib.parse.quote(key)}?depth=2", token)
+    say(f"This link names no frame. The frames of {data.get('name', 'the file')}:")
+    shown = 0
+    for page in (data.get("document") or {}).get("children") or []:
+        for node in page.get("children") or []:
+            if node.get("type") in FIGMA_FRAME_TYPES + ("SECTION",) and shown < 60:
+                say(f"  {page.get('name', '?')} / {node.get('name', '?')}   --node {node.get('id')}")
+                shown += 1
+    say("Copy a frame's link in Figma (right click the frame, Copy link) and import that, or repeat --node for several frames.")
+
+
+def figma_tokens(meta: dict) -> tuple:
+    """A proposal of tokens from Figma variables (Enterprise plans): (tree, number of variables that were kept)."""
+    variables = meta.get("variables") or {}
+    collections = meta.get("variableCollections") or {}
+
+    def resolve(var: dict, mode: str, depth: int = 0):
+        value = (var.get("valuesByMode") or {}).get(mode)
+        if isinstance(value, dict) and value.get("type") == "VARIABLE_ALIAS" and depth < 8:
+            target = variables.get(value.get("id"))
+            if not isinstance(target, dict):
+                return None
+            tmode = mode if mode in (target.get("valuesByMode") or {}) else (collections.get(target.get("variableCollectionId")) or {}).get("defaultModeId")
+            return resolve(target, tmode, depth + 1)
+        return value
+
+    tree: dict = {"$description": "PROPOSED from Figma variables by `design import`. Rename the groups and tokens to this project's names (see .ai/design/README.md), check each unit, "
+                                  "then save as tokens.json and run sync. Nothing reads this file."}
+    kept = 0
+    for var in sorted((v for v in variables.values() if isinstance(v, dict)), key=lambda v: str(v.get("name"))):
+        coll = collections.get(var.get("variableCollectionId")) or {}
+        default = coll.get("defaultModeId")
+        dark = next((m.get("modeId") for m in coll.get("modes") or [] if m.get("modeId") != default and re.search("dark", str(m.get("name")), re.I)), None)
+        value = resolve(var, default)
+        token = None
+        if var.get("resolvedType") == "COLOR" and isinstance(value, dict):
+            light = figma_hex(value, 1.0)
+            if light:
+                token = {"$type": "color", "$value": light}
+                other = figma_hex(resolve(var, dark) or {}, 1.0) if dark else None
+                if other and other != light:
+                    token["$extensions"] = {"scaffolder": {"dark": other}}
+        elif var.get("resolvedType") == "FLOAT" and figma_number(value) is not None:
+            token = {"$type": "dimension", "$value": f"{figma_number(value)}px", "$description": "a Figma number: check that px is its unit"}
+        if token is None:
+            continue
+        path = [ref_slug(coll.get("name", ""), "variables")] + [ref_slug(p, "x") for p in str(var.get("name", "")).split("/") if p.strip()]
+        node = tree
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+            if "$value" in node:
+                break
+        else:
+            if path[-1] not in node:
+                node[path[-1]] = token
+                kept += 1
+    return tree, kept
+
+
+def figma_import(url: str, directory: Path, manifest: dict, name: str, nodes: list, scale: float, variables: bool) -> list:
+    key, ids = figma_parse(url)
+    ids = ids + [figma_node_id(n) for n in nodes if figma_node_id(n) not in ids]
+    token = os.environ.get("FIGMA_TOKEN", "").strip()
+    if not token:
+        die("a Figma link needs a personal access token in the FIGMA_TOKEN environment variable (never in a file): Figma > Settings > Security > Personal access tokens, "
+            "scope file_content:read (add file_variables:read only for --variables on an Enterprise plan). Then:  export FIGMA_TOKEN=...   (PowerShell: $env:FIGMA_TOKEN = \"...\")", EXIT_USAGE)
+    if not 0.5 <= scale <= 4:
+        die("--scale is between 0.5 and 4", EXIT_USAGE)
+    quoted = urllib.parse.quote(key)
+    try:
+        if not ids:
+            figma_listing(key, token)
+            sys.exit(EXIT_HUMAN)
+        listed = urllib.parse.quote(",".join(ids), safe=",:;")
+        doc = figma_get(f"/v1/files/{quoted}/nodes?ids={listed}", token)
+        targets = figma_targets(doc.get("nodes") or {}, ids)[:REF_MAX_FRAMES]
+        if not targets:
+            die("there is no frame to export in what the link points at", EXIT_FAIL)
+        wanted = urllib.parse.quote(",".join(t["id"] for t in targets), safe=",:;")
+        images = figma_get(f"/v1/images/{quoted}?ids={wanted}&format=png&scale={scale:g}", token)
+        if images.get("err"):
+            die(f"Figma could not render the frames: {images['err']}", EXIT_FAIL)
+        urls = images.get("images") if isinstance(images.get("images"), dict) else {}
+        made: list = []
+        base = figma_api_base()
+        for node in targets:
+            nid = node["id"]
+            frame = str(node.get("name") or "frame")
+            stem = (name if name and len(targets) == 1 else (f"{name}-" if name else "") + ref_slug(frame, "frame") + "-" + nid.replace(":", "-").replace(";", "-"))
+            source = f"https://www.figma.com/design/{key}?node-id={nid.replace(':', '-')}"
+            address = urls.get(nid)
+            if not address:
+                say(warn(f"  skipped {frame!r} ({nid}): Figma could not render it (hidden or empty?)"))
+                continue
+            if not (address.startswith("https://") or (base != FIGMA_DEFAULT_API and address.startswith(base + "/"))):
+                die(f"Figma gave an image address that is not https, so it was not fetched ({frame!r})", EXIT_FAIL)
+            try:
+                data = figma_fetch(address, None, REF_MAX_BYTES)
+            except FigmaError as e:
+                die(f"could not download the image of {frame!r}: {e}", EXIT_FAIL)
+            info = image_info(data)
+            if info is None:
+                die(f"what Figma returned for {frame!r} is not an image", EXIT_FAIL)
+            texts, census = figma_census(node)
+            ref_forget(directory, manifest, source)
+            entry = {"kind": "figma-frame", "source": source, "width": info[1], "height": info[2],
+                     "figma": {"fileKey": key, "nodeId": nid, "name": frame, "fileName": doc.get("name"), "lastModified": doc.get("lastModified"), "scale": scale}}
+            if census:
+                entry["census"] = census
+            made.append(ref_put(directory, manifest, f"{stem}.png", data, entry))
+            if texts:
+                made.append(ref_put(directory, manifest, f"{stem}.txt", ("\n".join(texts) + "\n").encode("utf-8"),
+                                    {"kind": "text", "source": source, "of": f"{stem}.png"}))
+        if variables:
+            try:
+                meta = figma_get(f"/v1/files/{quoted}/variables/local", token).get("meta") or {}
+                tree, kept = figma_tokens(meta)
+                proposal = ROOT / ".ai" / "design" / "tokens.proposed.json"
+                proposal.parent.mkdir(parents=True, exist_ok=True)
+                with open(proposal, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(json.dumps(tree, indent=2, ensure_ascii=False) + "\n")
+                say(ok(f"  {kept} variable(s) proposed in {rel(proposal)}: rename them to this project's names (required colours: {', '.join(DESIGN_REQUIRED_COLORS)}), save as tokens.json, then sync"))
+            except FigmaError as e:
+                say(warn(f"  variables skipped: {e}" + (" (the Variables API is for Enterprise plans)" if e.code in (403, 404) else "")))
+        return made
+    except FigmaError as e:
+        die(str(e).replace(token, "***"), EXIT_FAIL)
+
+
+def design_import_sources(directory: Path, sources: list, name: str = "", pages: str = "", dpi: int = 150, scale: float = 2, nodes: list | None = None, variables: bool = False) -> list:
+    """Turn each image, PDF or Figma link into reference pictures in `directory` and record them; the entries made."""
+    manifest = ref_load(directory)
+    made: list = []
+    for source in sources:
+        if re.match(r"https?://", source):
+            made += figma_import(source, directory, manifest, name, nodes or [], scale, variables)
+            continue
+        path = Path(source).expanduser()
+        if not path.is_file():
+            die(f"{source} is not a file (and not a Figma link)", EXIT_USAGE)
+        if path.suffix.lower() == ".pdf":
+            made += pdf_import(path, directory, manifest, name, pages, dpi)
+        else:
+            made += image_import(path, directory, manifest, name)
+    ref_save(directory, manifest)
+    return made
+
+
+def design_import(cfg: dict, args: argparse.Namespace) -> int:
+    sources = list(getattr(args, "source", None) or [])
+    if not sources:
+        die("name what to import: an image (.png .jpg .webp .gif), a .pdf, or a Figma link", EXIT_USAGE)
+    if args.feature and args.project:
+        die("choose --feature or --project, not both", EXIT_USAGE)
+    if args.feature:
+        spec = find_spec(cfg, args.feature)
+        if spec is None:
+            die(f"no feature {args.feature!r}: create it first (./scripts/sdlc new <slug>) and use its id, such as FEAT-001", EXIT_USAGE)
+        directory = spec / "design"
+    elif args.project:
+        directory = ROOT / REF_PROJECT_DIR
+    else:
+        die("say where the references belong: --feature FEAT-001 (the screens of one feature) or --project (the style guide)", EXIT_USAGE)
+    if args.name and len(sources) > 1:
+        die("--name names one import: leave it out when importing several", EXIT_USAGE)
+    if args.name and ref_slug(args.name, "") != args.name:
+        die("--name is lowercase letters, digits and dashes", EXIT_USAGE)
+    made = design_import_sources(directory, sources, args.name or "", args.pages or "", args.dpi, args.scale, args.node or [], args.variables)
+    if not made:
+        say(warn("nothing was imported"))
+        return EXIT_FAIL
+    say(ok(f"imported {len(made)} file(s) into {rel(directory)}:"))
+    for r in made:
+        say(f"  {r['file']}   {ref_describe(r)}")
+        census = r.get("census") or {}
+        if census.get("colors"):
+            say(dim("    colours: " + ", ".join(f"{v} x{n}" for v, n in census["colors"][:8])))
+        if census.get("fontSizes"):
+            say(dim("    type sizes: " + ", ".join(f"{v} x{n}" for v, n in census["fontSizes"][:6])))
+    if not cfg.get("design"):
+        say("Next: the API is drafted from these: every field a screen shows and every action it offers needs an endpoint. `./scripts/sdlc spec <requirements> --focus \"the API\"` and `implement` show the pictures to the agent.")
+    elif args.feature:
+        say("Next: write the PRD's UI & design section from these (skill .ai/skills/implement-ui); `./scripts/sdlc implement` shows them to the agent.")
+    else:
+        say("Next: derive the design tokens from these into .ai/design/tokens.json, then ./scripts/sdlc design sync.")
+    return EXIT_OK
+
+
+def design_check_references(cfg: dict) -> list:
+    """Every reference a manifest lists exists and is byte for byte what was imported."""
+    problems: list = []
+    specs = ROOT / cfg.get("facts", {}).get("specsDir", ".ai/specs")
+    for directory in [ROOT / REF_PROJECT_DIR] + [d / "design" for d in sorted(specs.glob("FEAT-*"))]:
+        manifest = directory / REF_MANIFEST
+        if not manifest.exists():
+            continue
+        try:
+            listed = json.loads(manifest.read_text(encoding="utf-8")).get("references", [])
+        except (OSError, ValueError, AttributeError):
+            problems.append(f"{rel(manifest)} is not valid JSON: import the design again")
+            continue
+        for r in listed if isinstance(listed, list) else []:
+            file = r.get("file") if isinstance(r, dict) else None
+            if not isinstance(file, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file):
+                problems.append(f"{rel(manifest)} lists a file with an unusable name")
+                continue
+            if not (directory / file).is_file():
+                problems.append(f"{rel(directory / file)} is listed in references.json but missing: import the design again")
+            elif hashlib.sha256((directory / file).read_bytes()).hexdigest() != r.get("sha256"):
+                problems.append(f"{rel(directory / file)} is not what references.json recorded (edited or replaced): import it again so the record matches")
+    return problems
+
+
+def cmd_design(cfg: dict, args: argparse.Namespace) -> int:
+    design = cfg.get("design")
+    if args.action == "import":
+        return design_import(cfg, args)  # also in a project with no screen: a backend reads the design to know what its API must serve
+    if not design:
+        say(dim("This project has no design tokens: it has no screen (no web or mobile component). `design import` still works: the pictures tell the API what the screens need."))
+        return EXIT_OK
+    tokens, problems = design_load(design)
+    if problems:
+        say(bad(f"{design['tokens']} is not valid:"))
+        for p in problems:
+            say(f"  - {p}")
+        return EXIT_FAIL
+    if args.action == "sync":
+        for out in design["outputs"]:
+            target = ROOT / out["path"]
+            content = design_render(out["target"], tokens)
+            if design_on_disk(target) == content:
+                say(f"{out['path']}: already in sync")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content)
+            say(ok(f"{out['path']}: written from {design['tokens']}"))
+        return EXIT_OK
+    found, read = design_check(design, tokens)
+    found += design_check_references(cfg)
+    if found:
+        say(bad(f"{len(found)} design problem(s):"))
+        for p in found[:60]:
+            say(f"  - {p}")
+        if len(found) > 60:
+            say(f"  ... and {len(found) - 60} more")
+        say("Colours, spacing, radius and type sizes come from the tokens in " + design["tokens"] + " (rule: .ai/rules/design.md). Add '/* design:allow: <why> */' to a line only for a value that is deliberately not a token.")
+        return EXIT_FAIL
+    say(ok(f"design: {len(tokens)} tokens valid, {len(design['outputs'])} generated file(s) in sync, {read} source file(s) use only tokens"))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------- entry
+
+
+# --------------------------------------------------------------------------- api documentation
+#
+# A screen is half of a frontend; the other half is the API it talks to. `api import` brings the API's documentation into the
+# repository (an OpenAPI or Swagger document, a Postman collection, or a guide as PDF, Word, Markdown or text; a file or a link) and
+# records every file in .ai/api/apis.json with its checksum, so that an agent integrates against the operations that are DOCUMENTED
+# instead of guessing, and nothing changes unnoticed. Beside each machine-readable document a compact operation index
+# (endpoints.md) is GENERATED, `api show METHOD /path` prints one operation with its request and response types, and a PRD's
+# "API integration" section may only name operations that exist in the documentation (or in this project's own backend contract).
+# Nothing here proves that an API behaves as documented: that is what the facts against the running system are for.
+
+API_DIR = ".ai/api"
+API_MANIFEST = "apis.json"
+API_MAX_BYTES = 20 * 1024 * 1024
+API_METHODS = ("get", "put", "post", "delete", "patch", "options", "head", "trace")
+API_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+API_FILE = re.compile(r"[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+API_PROBES = ("/openapi.json", "/swagger.json", "/v3/api-docs", "/api-docs", "/openapi.yaml", "/swagger/v1/swagger.json")
+API_PROMPT_BUDGET = 12000
+API_SECTION = re.compile(r"^(#{2,3})[ \t]+(?:[0-9]+\.[ \t]*)?API[ \t]+integration\b[^\n]*$", re.I | re.M)
+API_OPERATION = re.compile(r"`([A-Za-z]{3,7})[ \t]+(/[^`\s]*)`")
+API_KINDS = {"openapi": "OpenAPI", "swagger": "Swagger", "postman": "Postman collection", "document": "a guide"}
+
+
+# ---- a small YAML reader. OpenAPI documents are very often YAML and this tool uses the standard library only, so it reads the
+# part of YAML that API documents are written in: block mappings and sequences, plain, quoted and block (| and >) scalars, flow
+# [lists] and {maps}, comments, and the first document of a file. Anchors, aliases, tags, merge keys and several documents are not
+# supported: they raise YamlError, and the import then keeps the file but builds no index. Mapping keys are always strings.
+
+
+class YamlError(ValueError):
+    """Something this reader does not support, or a syntax error."""
+
+
+YAML_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r", "e": "\x1b",
+                " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+YAML_INT = re.compile(r"[-+]?[0-9]+")
+YAML_FLOAT = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
+
+
+def yaml_scalar(text: str):
+    if text in ("", "~", "null", "Null", "NULL"):
+        return None
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    if YAML_INT.fullmatch(text):
+        return int(text)
+    if re.fullmatch(r"0x[0-9a-fA-F]+", text):
+        return int(text, 16)
+    if re.fullmatch(r"0o[0-7]+", text):
+        return int(text[2:], 8)
+    if YAML_FLOAT.fullmatch(text):
+        return float(text)
+    return text
+
+
+def yaml_decode_double(text: str) -> str:
+    def one(m):
+        code = m.group(1)
+        if len(code) > 1 and code[0] in "xuU":
+            return chr(int(code[1:], 16))
+        if code in YAML_ESCAPES:
+            return YAML_ESCAPES[code]
+        raise YamlError("an unknown escape \\" + code + " in a quoted string")
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", one, text, flags=re.S)
+
+
+def yaml_quote_end(text: str, quote: str):
+    """Index of the quote that closes a quoted scalar whose content starts at text[0], or None."""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote == '"' and ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and text[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return None
+
+
+def yaml_unquote(quote: str, raw: str) -> str:
+    return yaml_decode_double(raw) if quote == '"' else raw.replace("''", "'")
+
+
+def yaml_comment_free(line: str) -> str:
+    """The line without a trailing comment (a # starts one at the start or after a space, outside quotes)."""
+    if "#" not in line:
+        return line.rstrip(" \t")
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 1
+            elif ch == quote:
+                if quote == "'" and line[i + 1:i + 2] == "'":
+                    i += 1
+                else:
+                    quote = ""
+        elif ch in ("'", '"') and (i == 0 or line[i - 1] in " \t[{,"):
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip(" \t")
+        i += 1
+    return line.rstrip(" \t")
+
+
+def yaml_split_key(text: str):
+    """(key, offset of what follows the colon) when `text` begins a mapping entry, else None."""
+    if text[:1] in ("'", '"'):
+        end = yaml_quote_end(text[1:], text[0])
+        if end is None:
+            return None
+        after = end + 2
+        if text[after:after + 1] == ":" and (after + 1 == len(text) or text[after + 1] in " \t"):
+            return yaml_unquote(text[0], text[1:end + 1]), after + 1
+        return None
+    if text[:1] in ("[", "{"):
+        return None
+    for i, ch in enumerate(text):
+        if ch == ":" and (i + 1 == len(text) or text[i + 1] in " \t"):
+            key = text[:i].rstrip(" \t")
+            return (key, i + 1) if key else None
+    return None
+
+
+def yaml_flow_depth(text: str) -> int:
+    depth, quote, i = 0, "", 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"') and (i == 0 or text[i - 1] in " \t[{,:"):
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        i += 1
+    return depth
+
+
+def yaml_flow(text: str):
+    """A flow collection written on one line: [a, b] or {a: 1, b: [2]}."""
+    pos = [0]
+
+    def ws() -> None:
+        while pos[0] < len(text) and text[pos[0]] in " \t":
+            pos[0] += 1
+
+    def quoted() -> str:
+        q = text[pos[0]]
+        end = yaml_quote_end(text[pos[0] + 1:], q)
+        if end is None:
+            raise YamlError("an unterminated quoted string in a flow collection")
+        raw = text[pos[0] + 1:pos[0] + 1 + end]
+        pos[0] += end + 2
+        return yaml_unquote(q, raw)
+
+    def plain(in_map: bool) -> str:
+        start = pos[0]
+        while pos[0] < len(text):
+            ch = text[pos[0]]
+            if ch in ",]}" or (in_map and ch == ":" and (pos[0] + 1 == len(text) or text[pos[0] + 1] in " \t,]}")):
+                break
+            pos[0] += 1
+        return text[start:pos[0]].strip(" \t")
+
+    def node(in_map: bool):
+        ws()
+        ch = text[pos[0]] if pos[0] < len(text) else ""
+        if ch == "[":
+            return seq()
+        if ch == "{":
+            return mapping()
+        if ch in ("'", '"'):
+            return quoted()
+        if ch in ("&", "*", "!"):
+            raise YamlError("anchors, aliases and tags are not supported")
+        return yaml_scalar(plain(in_map))
+
+    def seq() -> list:
+        pos[0] += 1
+        out: list = []
+        while True:
+            ws()
+            if pos[0] >= len(text):
+                raise YamlError("a flow sequence is never closed")
+            if text[pos[0]] == "]":
+                pos[0] += 1
+                return out
+            out.append(node(False))
+            ws()
+            if text[pos[0]:pos[0] + 1] == ",":
+                pos[0] += 1
+            elif text[pos[0]:pos[0] + 1] != "]":
+                raise YamlError("expected , or ] in a flow sequence")
+
+    def mapping() -> dict:
+        pos[0] += 1
+        out: dict = {}
+        while True:
+            ws()
+            if pos[0] >= len(text):
+                raise YamlError("a flow mapping is never closed")
+            if text[pos[0]] == "}":
+                pos[0] += 1
+                return out
+            key = quoted() if text[pos[0]] in ("'", '"') else plain(True)
+            ws()
+            value = None
+            if text[pos[0]:pos[0] + 1] == ":":
+                pos[0] += 1
+                ws()
+                if pos[0] < len(text) and text[pos[0]] not in ",}":
+                    value = node(True)
+            out[str(key)] = value
+            ws()
+            if text[pos[0]:pos[0] + 1] == ",":
+                pos[0] += 1
+            elif text[pos[0]:pos[0] + 1] != "}":
+                raise YamlError("expected , or } in a flow mapping")
+
+    value = node(False)
+    ws()
+    if pos[0] != len(text):
+        raise YamlError("unexpected text after a flow collection")
+    return value
+
+
+def yaml_fold(lines: list) -> str:
+    """Folded (>) text: a single line break becomes a space, blank lines stay line breaks, more-indented lines keep theirs."""
+    out, prev, blanks = "", None, 0
+    for line in lines:
+        if line == "":
+            blanks += 1
+            continue
+        more = line[:1] in (" ", "\t")
+        if prev is None:
+            out = line
+        elif blanks == 0:
+            out += ("\n" if more or prev[:1] in (" ", "\t") else " ") + line
+        else:
+            out += "\n" * (blanks + (1 if more or prev[:1] in (" ", "\t") else 0)) + line
+        prev, blanks = line, 0
+    return out
+
+
+class YamlReader:
+    def __init__(self, text: str):
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").split("\n")
+        body: list = []
+        started = False
+        for n, line in enumerate(lines):
+            if not started and (line.strip(" \t") == "" or line.lstrip(" \t").startswith("#") or line.startswith("%")):
+                body.append("")
+                continue
+            if line[:3] == "---" and (len(line) == 3 or line[3] in " \t"):
+                if started:
+                    break
+                if line[3:].strip(" \t") and not line[3:].strip(" \t").startswith("#"):
+                    raise YamlError("content on the same line as --- is not supported")
+                started = True
+                body.append("")
+                continue
+            if line.rstrip(" \t") == "...":
+                break
+            started = True
+            if re.match(r" *\t", line):
+                raise YamlError(f"line {n + 1}: a tab is used for indentation")
+            body.append(line)
+        self.lines = body
+        self.i = 0
+
+    @staticmethod
+    def _indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def _sig(self):
+        """Index of the next line that has content (not blank, not a comment); self.i does not move."""
+        j = self.i
+        while j < len(self.lines):
+            s = self.lines[j].strip(" \t")
+            if s and not s.startswith("#"):
+                return j
+            j += 1
+        return None
+
+    def parse(self):
+        j = self._sig()
+        if j is None:
+            return None
+        self.i = j
+        value = self._node(self._indent(self.lines[j]))
+        k = self._sig()
+        if k is not None:
+            raise YamlError(f"line {k + 1}: unexpected content (a second document or a wrong indent)")
+        return value
+
+    def _node(self, min_indent: int):
+        j = self._sig()
+        if j is None:
+            return None
+        line = self.lines[j]
+        ind = self._indent(line)
+        if ind < min_indent:
+            return None
+        self.i = j
+        body = yaml_comment_free(line[ind:])
+        if body == "-" or body.startswith("- "):
+            return self._seq(ind)
+        if yaml_split_key(body) is not None:
+            return self._map(ind)
+        self.i = j + 1
+        return self._value(line[ind:], ind - 1)
+
+    def _nested(self, indent: int, same_indent_sequence: bool):
+        """The value of a key or a dash that has nothing after it on its line: a deeper block, or (for a key) a sequence at its own indent."""
+        k = self._sig()
+        if k is None:
+            return None
+        ind = self._indent(self.lines[k])
+        body = yaml_comment_free(self.lines[k][ind:])
+        if ind > indent:
+            return self._node(indent + 1)
+        if same_indent_sequence and ind == indent and (body == "-" or body.startswith("- ")):
+            return self._seq(indent)
+        return None
+
+    def _map(self, indent: int) -> dict:
+        out: dict = {}
+        while True:
+            j = self._sig()
+            if j is None:
+                break
+            line = self.lines[j]
+            ind = self._indent(line)
+            if ind < indent:
+                break
+            if ind > indent:
+                raise YamlError(f"line {j + 1}: unexpected indentation")
+            body = yaml_comment_free(line[ind:])
+            if body == "-" or body.startswith("- "):
+                break
+            found = yaml_split_key(body)
+            if found is None:
+                raise YamlError(f"line {j + 1}: expected `key: value`")
+            key, offset = found
+            if key == "<<":
+                raise YamlError(f"line {j + 1}: merge keys (<<) are not supported")
+            if key in out:
+                raise YamlError(f"line {j + 1}: the key {key!r} appears twice")
+            self.i = j + 1
+            rest = line[ind + offset:]
+            out[key] = self._nested(indent, True) if yaml_comment_free(rest).strip(" \t") == "" else self._value(rest, indent)
+        return out
+
+    def _seq(self, indent: int) -> list:
+        out: list = []
+        while True:
+            j = self._sig()
+            if j is None:
+                break
+            line = self.lines[j]
+            ind = self._indent(line)
+            body = yaml_comment_free(line[ind:])
+            if ind < indent or not (body == "-" or body.startswith("- ")):
+                break
+            if ind > indent:
+                raise YamlError(f"line {j + 1}: unexpected indentation")
+            after = line[ind + 1:]
+            item = after.lstrip(" ")
+            offset = ind + 1 + (len(after) - len(item))
+            self.i = j + 1
+            cf = yaml_comment_free(item)
+            if cf.strip(" \t") == "":
+                out.append(self._nested(indent, False))
+            elif cf == "-" or cf.startswith("- ") or yaml_split_key(cf) is not None:
+                # `- key: value` or `- - x`: the rest of the line starts a block of its own, at the column where it begins
+                self.lines[j] = " " * offset + item
+                self.i = j
+                out.append(self._node(offset))
+            else:
+                out.append(self._value(item, indent))
+        return out
+
+    def _value(self, rest: str, parent: int):
+        raw = rest.strip(" \t")
+        text = yaml_comment_free(raw)
+        ch = text[:1]
+        if ch in ("|", ">"):
+            return self._block(text, parent)
+        if ch in ("&", "*", "!"):
+            raise YamlError("anchors, aliases and tags are not supported")
+        if ch in ("[", "{"):
+            blanks = 0
+            while yaml_flow_depth(text) > 0:
+                if self.i >= len(self.lines):
+                    raise YamlError("a flow collection is never closed")
+                more = yaml_comment_free(self.lines[self.i]).strip(" \t")
+                self.i += 1
+                if more == "":
+                    blanks += 1
+                    continue
+                # a line break folds to a space, k blank lines to k line breaks, and a backslash before the break joins the lines with nothing
+                joiner = "\n" * blanks if blanks else " "
+                if not blanks and (len(text) - len(text.rstrip("\\"))) % 2 == 1:
+                    text, joiner = text[:-1], ""
+                text += joiner + more
+                blanks = 0
+            return yaml_flow(text)
+        if ch in ("'", '"'):
+            return self._quoted(raw)
+        return yaml_scalar(self._plain(text, parent))
+
+    def _plain(self, first: str, parent: int) -> str:
+        text, blanks, j = first.strip(" \t"), 0, self.i
+        while j < len(self.lines):
+            raw = self.lines[j]
+            if raw.strip(" \t") == "":
+                blanks += 1
+                j += 1
+                continue
+            if self._indent(raw) <= parent or raw.lstrip(" \t").startswith("#"):
+                break
+            text += ("\n" * blanks if blanks else " ") + yaml_comment_free(raw).strip(" \t")
+            blanks = 0
+            j += 1
+            self.i = j
+        return text
+
+    def _quoted(self, raw: str):
+        quote, buf, parts = raw[0], raw[1:], []
+        while True:
+            end = yaml_quote_end(buf, quote)
+            if end is not None:
+                parts.append(buf[:end])
+                tail = buf[end + 1:].strip(" \t")
+                break
+            parts.append(buf)
+            if self.i >= len(self.lines):
+                raise YamlError("a quoted string is never closed")
+            buf = self.lines[self.i]
+            self.i += 1
+        if tail and not tail.startswith("#"):
+            raise YamlError("unexpected text after a quoted string: " + tail[:30])
+        text, breaks = parts[0], 1
+        for n, part in enumerate(parts[1:], 1):
+            last = n == len(parts) - 1
+            piece = part.lstrip(" \t") if last else part.strip(" \t")
+            prev = parts[n - 1]
+            if quote == '"' and breaks == 1 and (len(prev) - len(prev.rstrip("\\"))) % 2 == 1:
+                text = text[:-1] + piece  # an escaped line break joins the two lines with nothing between them
+                continue
+            if piece == "" and not last:
+                breaks += 1
+                continue
+            text = text.rstrip(" \t") + ("\n" * (breaks - 1) if breaks > 1 else " ") + piece
+            breaks = 1
+        return yaml_unquote(quote, text)
+
+    def _block(self, header: str, parent: int) -> str:
+        m = re.fullmatch(r"([|>])(?:([1-9])([+-]?)|([+-]?)([1-9])?)", header.strip(" \t"))
+        if not m:
+            raise YamlError("cannot read the block scalar header " + header)
+        digit, chomp = m.group(2) or m.group(5), m.group(3) or m.group(4) or ""
+        indent = parent + int(digit) if digit else None
+        content: list = []
+        j = self.i
+        while j < len(self.lines):
+            raw = self.lines[j]
+            if raw.strip(" \t") == "":
+                content.append("")
+                j += 1
+                continue
+            ind = self._indent(raw)
+            if indent is None:
+                if ind <= parent:
+                    break
+                indent = ind
+            if ind < indent:
+                break
+            content.append(raw[indent:])
+            j += 1
+        self.i = j
+        trail = 0
+        while content and content[-1] == "":
+            content.pop()
+            trail += 1
+        text = "\n".join(content) if m.group(1) == "|" else yaml_fold(content)
+        if not content:
+            return "\n" * trail if chomp == "+" else ""
+        return text if chomp == "-" else text + "\n" + ("\n" * trail if chomp == "+" else "")
+
+
+def yaml_load(text: str):
+    return YamlReader(text).parse()
+
+
+# ---- reading an API document
+
+def api_doc_parse(data: bytes) -> tuple:
+    """(document, "") or (None, why not)."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, "it is not UTF-8 text"
+    try:
+        doc = json.loads(text) if text.lstrip()[:1] in ("{", "[") else yaml_load(text)
+    except (ValueError, RecursionError) as e:
+        return None, str(e)
+    if isinstance(doc, dict) and isinstance(doc.get("contract"), int) and isinstance(doc.get("paths"), dict) and "openapi" not in doc and "swagger" not in doc:
+        # the committed contract of a backend generated by this tool (.ai/contract/openapi.json): paths and schemas, read as OpenAPI
+        doc = {"openapi": "3.0.0", "info": {"title": "API contract", "version": str(doc["contract"])}, "paths": doc["paths"],
+               "components": {"schemas": doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}}}
+    return doc, ""
+
+
+def api_kind(doc) -> str:
+    """openapi, swagger, postman, or "" when the document is none of them."""
+    if not isinstance(doc, dict):
+        return ""
+    if str(doc.get("openapi", "")).startswith("3") and isinstance(doc.get("paths", {}), dict):
+        return "openapi"
+    if str(doc.get("swagger", "")).startswith("2") and isinstance(doc.get("paths", {}), dict):
+        return "swagger"
+    info = doc.get("info")
+    if isinstance(info, dict) and isinstance(doc.get("item"), list) and ("postman" in str(info.get("schema", "")).lower() or "_postman_id" in info):
+        return "postman"
+    return ""
+
+
+def api_ref(doc, ref):
+    """What a local reference (#/components/schemas/Pet) points at, or None."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node = doc
+    for part in ref[2:].split("/"):
+        part = urllib.parse.unquote(part).replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def api_deref(doc, node):
+    """`node`, or what it references when it is only a reference (a parameter, a response, a request body)."""
+    seen = 0
+    while isinstance(node, dict) and "$ref" in node and seen < 8:
+        node, seen = api_ref(doc, node["$ref"]), seen + 1
+    return node if isinstance(node, dict) else {}
+
+
+def api_media_schema(doc, node):
+    """(media type, schema) of a request body or a response, whichever of OpenAPI 3 and Swagger 2 wrote it."""
+    node = api_deref(doc, node)
+    content = node.get("content")
+    if isinstance(content, dict) and content:
+        media = "application/json" if "application/json" in content else next(iter(content))
+        body = content[media]
+        return media, (body.get("schema") if isinstance(body, dict) else None)
+    return "", node.get("schema")
+
+
+def api_ops(doc: dict, kind: str) -> list:
+    """Every operation of a document, in a fixed order: [{method, path, op, params, summary, id, tags, deprecated}]."""
+    if kind == "postman":
+        return api_postman_ops(doc)
+    ops: list = []
+    paths = doc.get("paths") if isinstance(doc.get("paths"), dict) else {}
+    for path in sorted(paths):
+        item = api_deref(doc, paths[path])
+        shared = item.get("parameters") if isinstance(item.get("parameters"), list) else []
+        for method in API_METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            own = op.get("parameters") if isinstance(op.get("parameters"), list) else []
+            merged: dict = {}
+            for p in list(shared) + list(own):
+                p = api_deref(doc, p)
+                if p.get("name"):
+                    merged[(p["name"], p.get("in", ""))] = p
+            summary = op.get("summary") or str(op.get("description") or "").strip().split("\n")[0]
+            tags = [str(t) for t in op.get("tags", []) if isinstance(t, (str, int))] if isinstance(op.get("tags"), list) else []
+            ops.append({"method": method.upper(), "path": str(path), "op": op, "params": list(merged.values()), "summary": str(summary or "").strip(),
+                        "id": str(op.get("operationId") or ""), "tags": tags, "deprecated": op.get("deprecated") is True})
+    return ops
+
+
+def api_postman_ops(doc: dict) -> list:
+    ops: list = []
+
+    def walk(items, folders) -> None:
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if isinstance(it.get("item"), list):
+                walk(it["item"], folders + [str(it.get("name") or "")])
+                continue
+            req = it.get("request")
+            if isinstance(req, str):
+                req = {"method": "GET", "url": req}
+            if not isinstance(req, dict):
+                continue
+            url = req.get("url")
+            raw = url if isinstance(url, str) else (url.get("raw", "") if isinstance(url, dict) else "")
+            segments = url.get("path") if isinstance(url, dict) and isinstance(url.get("path"), list) else None
+            if segments is None:
+                tail = re.sub(r"^(?:[a-z]+://)?(?:\{\{[^}]*\}\}|[^/?#]*)", "", str(raw).split("?")[0].split("#")[0])
+                segments = [s for s in tail.split("/") if s]
+            names = [s.get("value", "") if isinstance(s, dict) else str(s) for s in segments]
+            names = [re.sub(r"^:(\w+)$", r"{\1}", re.sub(r"\{\{([^}]*)\}\}", r"{\1}", n)) for n in names]
+            path = "/" + "/".join(names)
+            params = [{"name": m.group(1), "in": "path", "required": True} for m in (re.fullmatch(r"\{([^}/]+)\}", n) for n in names) if m]
+            query = url.get("query") if isinstance(url, dict) and isinstance(url.get("query"), list) else []
+            params += [{"name": str(q.get("key")), "in": "query", "required": False} for q in query if isinstance(q, dict) and q.get("key") and not q.get("disabled")]
+            ops.append({"method": str(req.get("method") or "GET").upper(), "path": path, "op": it, "params": params, "summary": str(it.get("name") or ""),
+                        "id": "", "tags": [" / ".join(f for f in folders if f)] if folders else [], "deprecated": False})
+
+    walk(doc.get("item") or [], [])
+    ops.sort(key=lambda o: (o["path"], o["method"]))
+    return ops
+
+
+def api_norm(path: str) -> str:
+    """A path in the form two spellings of it share: no query, no trailing slash, every {name} or :name alike."""
+    path = path.split("?")[0].split("#")[0]
+    path = re.sub(r"\{[^}/]*\}|<[^>/]*>|(?<=/):[A-Za-z_][A-Za-z0-9_]*", "{}", path)
+    return path.rstrip("/") or "/"
+
+
+def api_same_path(template: str, given: str) -> bool:
+    """Whether `given` (a path as written, or one with real values such as /pets/12) fits `template` (/pets/{}), segment by segment."""
+    a, b = template.split("/"), given.split("/")
+    return len(a) == len(b) and all(x == y or x == "{}" or y == "{}" for x, y in zip(a, b))
+
+
+def api_base_paths(doc: dict, kind: str) -> list:
+    """The path prefixes a server adds (/api/v3), so `/api/v3/pet` and `/pet` can name the same operation."""
+    bases: list = []
+    if kind == "swagger" and isinstance(doc.get("basePath"), str):
+        bases.append(doc["basePath"])
+    for s in doc.get("servers", []) if isinstance(doc.get("servers"), list) else []:
+        if isinstance(s, dict) and isinstance(s.get("url"), str):
+            bases.append(urllib.parse.urlsplit(re.sub(r"\{[^}]*\}", "x", s["url"])).path)
+    return sorted({b.rstrip("/") for b in bases if b.rstrip("/")})
+
+
+def api_servers(doc: dict, kind: str) -> list:
+    if kind == "swagger":
+        host = str(doc.get("host") or "")
+        base = str(doc.get("basePath") or "")
+        schemes = [str(s) for s in doc.get("schemes", [])] if isinstance(doc.get("schemes"), list) and doc.get("schemes") else ["https"]
+        return [f"{s}://{host}{base}" for s in schemes] if host else ([base] if base else [])
+    if kind == "postman":
+        wanted = ("baseurl", "base_url", "url", "host", "server")
+        return [str(v.get("value")) for v in doc.get("variable", []) if isinstance(v, dict) and str(v.get("key", "")).lower() in wanted and v.get("value")] if isinstance(doc.get("variable"), list) else []
+    return [str(s["url"]) for s in doc.get("servers", []) if isinstance(s, dict) and s.get("url")] if isinstance(doc.get("servers"), list) else []
+
+
+def api_auth(doc: dict, kind: str) -> list:
+    schemes = doc.get("securityDefinitions") if kind == "swagger" else (doc.get("components") or {}).get("securitySchemes") if isinstance(doc.get("components"), dict) else None
+    out = []
+    for name in sorted(schemes) if isinstance(schemes, dict) else []:
+        s = api_deref(doc, schemes[name])
+        what = str(s.get("type", "?"))
+        if s.get("scheme"):
+            what += " " + str(s["scheme"])
+        if s.get("in") and s.get("name"):
+            what += f" in {s['in']} `{s['name']}`"
+        out.append(f"{name} ({what})")
+    if kind == "postman" and isinstance(doc.get("auth"), dict) and doc["auth"].get("type"):
+        out.append(str(doc["auth"]["type"]))
+    return out
+
+
+def api_type(schema, depth: int = 2) -> str:
+    """A schema written the way TypeScript would: named schemas by name, inline objects spelled out to `depth` levels."""
+    if not isinstance(schema, dict):
+        return "any"
+    if "$ref" in schema:
+        return str(schema["$ref"]).rsplit("/", 1)[-1]
+    kind, nullable = schema.get("type"), schema.get("nullable") is True
+    if isinstance(kind, list):
+        nullable = nullable or "null" in kind
+        kind = next((k for k in kind if k != "null"), None)
+    if isinstance(schema.get("enum"), list):
+        out = " | ".join(json.dumps(v, ensure_ascii=False) for v in schema["enum"][:12]) + (" | ..." if len(schema["enum"]) > 12 else "")
+    elif isinstance(schema.get("oneOf") or schema.get("anyOf"), list):
+        out = " | ".join(api_type(s, depth) for s in (schema.get("oneOf") or schema.get("anyOf")))
+    elif isinstance(schema.get("allOf"), list):
+        out = " & ".join(api_type(s, depth) for s in schema["allOf"])
+    elif kind == "array":
+        inner = api_type(schema.get("items"), depth)
+        out = ("(" + inner + ")" if " | " in inner or " & " in inner else inner) + "[]"
+    elif kind == "object" or "properties" in schema or "additionalProperties" in schema:
+        required = schema.get("required") if isinstance(schema.get("required"), list) else []
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        if props and depth <= 0:
+            out = "{ ... }"
+        else:
+            fields = [f"{k}{'' if k in required else '?'}: {api_type(v, depth - 1)}" for k, v in props.items()]
+            extra = schema.get("additionalProperties")
+            if extra:
+                fields.append("[key: string]: " + (api_type(extra, depth - 1) if isinstance(extra, dict) else "any"))
+            out = "{ " + ", ".join(fields) + " }" if fields else "object"
+    elif kind:
+        out = f"{kind} ({schema['format']})" if schema.get("format") else str(kind)
+    else:
+        out = "any"
+    return out + " | null" if nullable else out
+
+
+def api_schema_refs(node, doc: dict, found: dict, limit: int = 60) -> None:
+    """Every named schema `node` mentions, directly or through other schemas: name -> schema."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            name = ref.rsplit("/", 1)[-1]
+            if ("/schemas/" in ref or "/definitions/" in ref) and name not in found and len(found) < limit:
+                target = api_ref(doc, ref)
+                if target is not None:
+                    found[name] = target
+                    api_schema_refs(target, doc, found, limit)
+            return
+        for value in node.values():
+            api_schema_refs(value, doc, found, limit)
+    elif isinstance(node, list):
+        for value in node:
+            api_schema_refs(value, doc, found, limit)
+
+
+def api_definition(name: str, schema, indent: str = "  ") -> list:
+    """A named schema as readable lines: one field per line with its description."""
+    if not isinstance(schema, dict):
+        return [f"{name} = any"]
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else None
+    if props is None or "allOf" in schema or "oneOf" in schema or "anyOf" in schema:
+        return [f"{name} = {api_type(schema, 1)}"]
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    lines = [f"{name} {{"]
+    for key, value in props.items():
+        note = str(value.get("description") or "").strip().split("\n")[0][:80] if isinstance(value, dict) else ""
+        lines.append(f"{indent}{key}{'' if key in required else '?'}: {api_type(value, 1)}" + (f"   // {note}" if note else ""))
+    return lines + ["}"]
+
+
+def api_op_line(o: dict, doc: dict, kind: str) -> str:
+    """One line for the operation index."""
+    inputs = [f"{p.get('name')}{'*' if p.get('required') else ''}" for p in o["params"] if p.get("in") != "body"]
+    outputs: list = []
+    if kind in ("openapi", "swagger"):
+        body = api_deref(doc, o["op"].get("requestBody")) if o["op"].get("requestBody") else None
+        if body is not None:
+            _, schema = api_media_schema(doc, body)
+            inputs.append(f"body {api_type(schema, 0)}" + ("*" if body.get("required") else ""))
+        for p in o["params"]:
+            if p.get("in") == "body":
+                inputs.append(f"body {api_type(p.get('schema'), 0)}" + ("*" if p.get("required") else ""))
+        responses = o["op"].get("responses") if isinstance(o["op"].get("responses"), dict) else {}
+        for code in sorted(responses, key=str):
+            _, schema = api_media_schema(doc, responses[code])
+            outputs.append(f"{code} {api_type(schema, 0)}" if schema else str(code))
+    line = f"- `{o['method']} {o['path']}`"
+    line += f" {o['id']}" if o["id"] else ""
+    line += (": " if o["summary"] or o["id"] else "") + (("(deprecated) " if o["deprecated"] else "") + o["summary"] if o["summary"] else "")
+    detail = ("in: " + ", ".join(inputs)) if inputs else ""
+    detail += ("; " if detail and outputs else "") + (("out: " + ", ".join(outputs)) if outputs else "")
+    return line + (f" ({detail})" if detail else "")
+
+
+def api_op_lines(ops: list, doc: dict, kind: str) -> list:
+    """The index lines of a document's operations, grouped by their first tag."""
+    groups: dict = {}
+    for o in ops:
+        groups.setdefault(o["tags"][0] if o["tags"] else "(untagged)", []).append(o)
+    out: list = []
+    for tag in sorted(groups):
+        out += [f"## {tag}"] + [api_op_line(o, doc, kind) for o in groups[tag]] + [""]
+    return out
+
+
+def api_index_text(entry: dict, doc: dict, ops: list) -> str:
+    """The generated endpoints.md of one imported document."""
+    title = str(entry.get("title") or entry["name"])
+    lines = [f"# {entry['name']}: {title}" + (f" {entry['version']}" if entry.get("version") else ""),
+             f"Generated by `./scripts/sdlc api import` from `{API_DIR}/{entry['file']}` (sha256 {str(entry['sha256'])[:12]}). Do not edit it: import the document again.", ""]
+    if entry.get("servers"):
+        lines.append("Servers: " + ", ".join(entry["servers"]))
+    if entry.get("auth"):
+        lines.append("Auth: " + ", ".join(entry["auth"]))
+    lines += ["`name*` is required; `body X*` is a required request body; `out:` lists the documented responses.", ""]
+    return "\n".join(lines + api_op_lines(ops, doc, entry["kind"])).rstrip() + "\n"
+
+
+def api_security(o: dict, doc: dict) -> str:
+    sec = o["op"].get("security", doc.get("security")) if isinstance(o["op"], dict) else None
+    if sec is None:
+        return ""
+    if not sec:
+        return "none"
+    return " or ".join("+".join(f"{k}" + (f" [{', '.join(v)}]" if isinstance(v, list) and v else "") for k, v in req.items()) or "none" for req in sec if isinstance(req, dict))
+
+
+def api_show_text(o: dict, src: dict) -> str:
+    """One operation with the types of everything it takes and returns."""
+    doc, kind = src["doc"], src["kind"]
+    lines = [f"{o['method']} {o['path']}   [{src['name']}]"]
+    if o["summary"]:
+        lines.append(("(deprecated) " if o["deprecated"] else "") + o["summary"])
+    meta = ([f"operationId: {o['id']}"] if o["id"] else []) + ([f"tags: {', '.join(o['tags'])}"] if o["tags"] else [])
+    if meta:
+        lines.append("   ".join(meta))
+    servers = api_servers(doc, kind)
+    if servers:
+        lines.append("servers: " + ", ".join(servers))
+    auth = api_security(o, doc)
+    if auth:
+        lines.append("auth: " + auth)
+    description = str(o["op"].get("description") or "").strip() if isinstance(o["op"], dict) else ""
+    if description and description != o["summary"]:
+        lines += ["", description[:600] + (" ..." if len(description) > 600 else "")]
+    if o["params"]:
+        lines += ["", "Parameters"]
+        for p in o["params"]:
+            schema = p.get("schema") if isinstance(p.get("schema"), dict) else ({"type": p["type"]} if p.get("type") else p.get("schema"))
+            note = str(p.get("description") or "").strip().split("\n")[0][:100]
+            lines.append(f"  {p.get('name')}   {p.get('in', '?')}   {api_type(schema, 1) if schema else '-'}   {'required' if p.get('required') else 'optional'}" + (f"   {note}" if note else ""))
+    refs: dict = {}
+    if kind == "postman":
+        req = o["op"].get("request") if isinstance(o["op"].get("request"), dict) else {}
+        raw = req.get("body", {}).get("raw") if isinstance(req.get("body"), dict) else None
+        if raw:
+            lines += ["", "Request body (an example from the collection)", "  " + str(raw).strip()[:800].replace("\n", "\n  ")]
+        saved = [r for r in o["op"].get("response", []) if isinstance(r, dict)] if isinstance(o["op"].get("response"), list) else []
+        if saved:
+            lines += ["", "Responses (examples saved in the collection)"]
+            for r in saved[:6]:
+                lines.append(f"  {r.get('code', '?')} {r.get('status', '')}".rstrip())
+                if r.get("body"):
+                    lines.append("    " + str(r["body"]).strip()[:500].replace("\n", "\n    "))
+    else:
+        body = o["op"].get("requestBody")
+        bodies = [(api_media_schema(doc, body), api_deref(doc, body).get("required"))] if body else []
+        bodies += [(("", p.get("schema")), p.get("required")) for p in o["params"] if p.get("in") == "body"]
+        for (media, schema), required in bodies:
+            lines += ["", f"Request body ({media or 'body'}{', required' if required else ''})", "  " + api_type(schema, 2)]
+            api_schema_refs(schema, doc, refs)
+        responses = o["op"].get("responses") if isinstance(o["op"].get("responses"), dict) else {}
+        if responses:
+            lines += ["", "Responses"]
+            for code in sorted(responses, key=str):
+                media, schema = api_media_schema(doc, responses[code])
+                said = str(api_deref(doc, responses[code]).get("description") or "").strip().split("\n")[0][:80]
+                lines.append(f"  {code}   " + (f"{media}   {api_type(schema, 2)}" if schema else "(no body)") + (f"   {said}" if said else ""))
+                api_schema_refs(schema, doc, refs)
+        for p in o["params"]:
+            api_schema_refs(p.get("schema"), doc, refs)
+        if refs:
+            lines += ["", "Types"]
+            for name in sorted(refs):
+                lines += ["  " + ln for ln in api_definition(name, refs[name])]
+    return "\n".join(lines) + "\n"
+
+
+# ---- the manifest and the documents on disk
+
+def api_write(path: Path, text: str) -> None:
+    """Text with LF line endings on every system (Path.write_text takes no newline argument before Python 3.10)."""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def api_load() -> dict:
+    try:
+        data = json.loads((ROOT / API_DIR / API_MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("apis"), list):
+        data = {"version": 1, "apis": []}
+    data["apis"] = [a for a in data["apis"] if isinstance(a, dict) and isinstance(a.get("name"), str)]
+    return data
+
+
+def api_save(manifest: dict) -> None:
+    manifest["apis"].sort(key=lambda a: a["name"])
+    (ROOT / API_DIR).mkdir(parents=True, exist_ok=True)
+    with open(ROOT / API_DIR / API_MANIFEST, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+
+def api_path(entry: dict, key: str):
+    """The file an entry records under `key` (file, index, text), or None unless it is a plain name inside the entry's own folder."""
+    value = entry.get(key)
+    name = entry.get("name")
+    if not isinstance(value, str) or not isinstance(name, str) or not API_NAME.fullmatch(name) or not API_FILE.fullmatch(value) or not value.startswith(name + "/"):
+        return None
+    return ROOT / API_DIR / value
+
+
+def api_read(entry: dict):
+    """(document, kind, ops, why not) of an imported machine-readable document."""
+    path = api_path(entry, "file")
+    try:
+        data = path.read_bytes() if path else b""
+        if path is None:
+            raise OSError("no usable file name")
+    except OSError:
+        return None, "", [], "its file is missing"
+    doc, why = api_doc_parse(data)
+    kind = api_kind(doc) if doc is not None else ""
+    if doc is None or not kind:
+        return None, "", [], why or "it is not an OpenAPI, Swagger or Postman document"
+    try:
+        return doc, kind, api_ops(doc, kind), ""
+    except (TypeError, ValueError, AttributeError, RecursionError) as e:
+        return None, "", [], f"it could not be read ({e})"
+
+
+def api_sources(cfg: dict) -> list:
+    """Every documented API the project can integrate with: the imported documents, and the project's own backend contract."""
+    out: list = []
+    for entry in api_load()["apis"]:
+        src = {"name": entry["name"], "entry": entry, "doc": None, "kind": entry.get("kind", ""), "ops": [], "why": ""}
+        if entry.get("kind") in ("openapi", "swagger", "postman") and entry.get("indexed", True):
+            doc, kind, ops, why = api_read(entry)
+            src.update({"doc": doc, "kind": kind or src["kind"], "ops": ops, "why": why})
+        out.append(src)
+    contract = (cfg.get("api") or {}).get("contract")
+    if contract and (ROOT / contract).is_file():
+        try:
+            snap = json.loads((ROOT / contract).read_text(encoding="utf-8"))
+            doc = {"openapi": "3.0.0", "info": {"title": "this project's backend"}, "paths": snap.get("paths", {}), "components": {"schemas": snap.get("schemas", {})}}
+            out.append({"name": "backend", "entry": {"name": "backend", "kind": "openapi", "title": "this project's backend", "file": contract}, "doc": doc, "kind": "openapi",
+                        "ops": api_ops(doc, "openapi"), "why": ""})
+        except (OSError, ValueError, AttributeError):
+            pass
+    return out
+
+
+API_KNOWN_CACHE: dict = {}
+
+
+def api_known(cfg: dict) -> tuple:
+    """({(METHOD, normalised path)}, whether any documentation exists, whether some of it cannot be searched for operations)."""
+    files = [ROOT / API_DIR / API_MANIFEST, ROOT / str((cfg.get("api") or {}).get("contract") or "-")]
+    files += [api_path(a, "file") or ROOT / "-" for a in api_load()["apis"]]
+    stamp = tuple((str(f), f.stat().st_mtime_ns, f.stat().st_size) if f.is_file() else (str(f), 0, 0) for f in files)
+    if API_KNOWN_CACHE.get("stamp") == stamp:
+        return API_KNOWN_CACHE["value"]
+    known: set = set()
+    sources = api_sources(cfg)
+    unsearchable = False
+    for s in sources:
+        if s["doc"] is None:
+            unsearchable = True
+            continue
+        bases = api_base_paths(s["doc"], s["kind"])
+        for o in s["ops"]:
+            for prefix in [""] + bases:
+                known.add((o["method"], api_norm(prefix + o["path"])))
+    API_KNOWN_CACHE.update({"stamp": stamp, "value": (known, bool(sources), unsearchable)})
+    return known, bool(sources), unsearchable
+
+
+def api_prd_section(prd_text: str):
+    """The body of the PRD's API integration section, or None when there is none."""
+    m = API_SECTION.search(prd_text)
+    if not m:
+        return None
+    rest = prd_text[m.end():]
+    nxt = re.search(r"^#{1," + str(len(m.group(1))) + r"}[ \t]+\S", rest, re.M)
+    return rest[:nxt.start()] if nxt else rest
+
+
+def api_prd_problems(cfg: dict, prd_text: str) -> list:
+    """What is wrong with the PRD's API integration section: missing, or naming an operation no documentation has."""
+    body = api_prd_section(prd_text)
+    if body is None:
+        return ["prd.md has no 'API integration' section: add it (write 'No API calls.' under it when the feature calls no API)"]
+    if re.search(r"\bno\s+api\s+calls?\b", body, re.I) or "TODO(prd)" in body:
+        return []  # (an unfinished section is reported by the TODO check, so it is not also reported as an unknown operation)
+    named = []
+    for m in API_OPERATION.finditer(body):
+        if m.group(1).lower() in API_METHODS:
+            named.append((m.group(1).upper(), m.group(2)))
+    if not named:
+        return ["prd.md's API integration section names no operation: list each one as `GET /path` (the way the documentation writes it), or write 'No API calls.'"]
+    known, anything, unsearchable = api_known(cfg)
+    if not anything:
+        return [f"prd.md's API integration section names `{named[0][0]} {named[0][1]}`, but no API documentation is imported: ./scripts/sdlc api import <file or link> first"]
+    problems = []
+    for method, path in dict.fromkeys(named):
+        if unsearchable or any(m == method and api_same_path(p, api_norm(path)) for m, p in known):
+            continue
+        same_path = sorted(m for m, p in known if p == api_norm(path))
+        close = difflib.get_close_matches(api_norm(path), sorted({p for _, p in known}), n=3, cutoff=0.6)
+        hint = (f" It exists as {', '.join(same_path)}." if same_path else (f" Similar paths: {', '.join(close)}." if close else ""))
+        problems.append(f"prd.md's API integration section names `{method} {path}`, which no imported API documents.{hint} (./scripts/sdlc api list shows every documented operation)")
+    return problems
+
+
+def api_references_text(cfg: dict, pending: list | None = None) -> str:
+    """What an agent is told about the API documentation: the files, and the operation index (all of it, if it is short)."""
+    sources = api_sources(cfg)
+    notes = ["- not imported yet, but this run imports it first: " + ", ".join(pending)] if pending else []
+    lines: list = []
+    index: list = []
+    for s in sources:
+        e = s["entry"]
+        if s["name"] == "backend":
+            lines.append(f"- this project's own backend, as its committed OpenAPI contract: `{e['file']}`")
+        elif e.get("kind") == "document":
+            files = [f"`{API_DIR}/{e['file']}`"] + ([f"its text `{API_DIR}/{e['text']}`"] if e.get("text") else [])
+            lines.append(f"- `{s['name']}`, a guide written for people: " + ", ".join(files) + ". It has no machine-readable operations: read it, and quote it where the PRD relies on it.")
+        else:
+            facts = [f"{API_KINDS.get(e.get('kind', ''), 'an API')} {e.get('spec', '')}".strip(), f"\"{e.get('title', s['name'])}\" {e.get('version', '')}".strip(),
+                     f"{e['operations']} operations" if "operations" in e else "no index could be built"]
+            where = f"`{API_DIR}/{e['file']}` is the document" + (f", `{API_DIR}/{e['index']}` its operation index" if e.get("index") else "")
+            extra = (f" Servers: {', '.join(e['servers'])}." if e.get("servers") else "") + (f" Auth: {', '.join(e['auth'])}." if e.get("auth") else "")
+            lines.append(f"- `{s['name']}` ({'; '.join(facts)}): {where}.{extra}")
+            if s["doc"] is None and s["why"]:
+                lines.append(f"  (the tool could not read it: {s['why']}; read the file yourself)")
+        if s["doc"] is not None and s["ops"]:
+            index += [f"### {s['name']}"] + api_op_lines(s["ops"], s["doc"], s["kind"])
+    if not lines:
+        return ("None imported, and this project has no backend of its own: the PRD's API integration section can only say `No API calls.` until a person imports "
+                "documentation with `./scripts/sdlc api import <file or link>`." + ((" " + notes[0]) if notes else ""))
+    head = ("API documentation (read-only). Integrate ONLY with operations these documents define: do not invent an endpoint, a field, a header or a status code. "
+            "If the requirements need something that is not documented, say so as a question (or an ASSUMPTION in the PRD) instead of guessing.\n" + "\n".join(lines + notes) + "\n\n")
+    text = "\n".join(index).rstrip()
+    if len(text) <= API_PROMPT_BUDGET:
+        return head + "Operations (`name*` is required, `out:` lists the documented responses; `./scripts/sdlc api show METHOD /path` prints one with all its types):\n\n" + text
+    counts = ", ".join(f"{s['name']}: {len(s['ops'])}" for s in sources if s["ops"])
+    return head + (f"The operation index is too long to include here ({counts} operations). Search it with `./scripts/sdlc api list --grep <word>` and read one operation, "
+                   "with every type it uses, with `./scripts/sdlc api show METHOD /path`; never read a whole document when one operation is what you need.")
+
+
+# ---- import
+
+def api_label(url: str) -> str:
+    """A link without its query, fragment and credentials (a query string may carry a token): safe to write down."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.hostname}{':' + str(parts.port) if parts.port else ''}{parts.path}"
+
+
+class ApiRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith(("http://", "https://")):
+            raise urllib.error.HTTPError(newurl, code, "a redirect to something that is not an http(s) link", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def api_fetch(url: str) -> tuple:
+    """(bytes, "") of what a link serves, or (None, why not)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "sdlc-api-import", "Accept": "application/json, application/yaml;q=0.9, */*;q=0.5"})
+    opener = urllib.request.build_opener(ApiRedirects)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            data = resp.read(API_MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code}"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, f"could not be reached ({getattr(e, 'reason', e)})"
+    return (data, "") if len(data) <= API_MAX_BYTES else (None, "larger than 20 MB")
+
+
+def api_fetch_document(url: str) -> tuple:
+    """(bytes, label, file name) of the API document a link serves. A link to a documentation PAGE is followed to the usual places the document lives."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        die(f"{url!r} is not an http(s) link", EXIT_USAGE)
+    if parts.username or parts.password:
+        die("a link with a user name or password in it is not accepted (it would be written down): download the document and import the file", EXIT_USAGE)
+    tried: list = []
+    candidates = [url] + [f"{parts.scheme}://{parts.netloc}{p}" for p in API_PROBES if parts.path != p]
+    for n, candidate in enumerate(candidates):
+        data, why = api_fetch(candidate)
+        if data is None:
+            tried.append(f"{api_label(candidate)}: {why}")
+            if n == 0 and why.startswith("could not be reached"):
+                break
+            continue
+        doc, parse_why = api_doc_parse(data)
+        if doc is not None and api_kind(doc):
+            name = Path(urllib.parse.urlsplit(candidate).path).name
+            name = name if Path(name).suffix.lower() in (".json", ".yaml", ".yml") else ("openapi.json" if data.lstrip()[:1] in (b"{", b"[") else "openapi.yaml")
+            return data, api_label(candidate), name
+        tried.append(f"{api_label(candidate)}: " + ("served something that is not an OpenAPI, Swagger or Postman document" if doc is not None else "not a document (" + parse_why[:60] + ")"))
+    die("no OpenAPI, Swagger or Postman document was found at that link. Tried:\n  " + "\n  ".join(tried)
+        + "\nOpen the documentation page, find the link to its JSON or YAML (often called openapi.json or swagger.json), and import that, or download it and import the file.", EXIT_USAGE)
+    return b"", "", ""
+
+
+def api_import_one(source: str, name: str, manifest: dict) -> tuple:
+    """Bring one document into .ai/api/<name>/ and record it: (its manifest entry, what changed since the last import of that name). Dies with a sentence about anything it cannot use."""
+    is_link = bool(re.match(r"https?://", source))
+    path = None
+    if is_link:
+        data, label, filename = api_fetch_document(source)
+    else:
+        path = Path(source).expanduser()
+        if not path.is_file():
+            die(f"{source} is not a file (and not an http(s) link)", EXIT_USAGE)
+        if path.stat().st_size > API_MAX_BYTES:
+            die(f"{source} is larger than 20 MB", EXIT_USAGE)
+        data, label, filename = path.read_bytes(), path.name, path.name
+    suffix = Path(filename).suffix.lower()
+    doc, kind, why, indexed = None, "", "", True
+    if suffix in SPEC_SOURCES:
+        kind = "document"
+    elif suffix in (".json", ".yaml", ".yml"):
+        doc, why = api_doc_parse(data)
+        kind = api_kind(doc) if doc is not None else ""
+        if doc is None:
+            guess = re.search(rb"(?m)^[\"']?(openapi|swagger)[\"']?\s*:\s*[\"']?([23])", data)
+            if suffix != ".json" and guess:
+                kind, indexed = guess.group(1).decode(), False
+                say(warn(f"  {label}: it looks like {'an OpenAPI' if kind == 'openapi' else 'a Swagger'} document, but this tool cannot read it ({why}). It is kept as it is, with no operation index:"
+                         " the agent reads the file itself, and the PRD's operations are not checked against it. Converting it to JSON gives the full benefit."))
+            else:
+                die(f"{label} is not readable as an API document: {why}", EXIT_USAGE)
+        elif not kind:
+            die(f"{label} is JSON/YAML, but not an OpenAPI 3.x, Swagger 2.0 or Postman collection document (no `openapi`, `swagger` or Postman `info.schema` field)", EXIT_USAGE)
+    else:
+        die(f"{filename}: not an API document this tool knows. Give it an OpenAPI or Swagger file (.json, .yaml, .yml), a Postman collection (.json), a link to one, or a guide ({', '.join(SPEC_SOURCES)})", EXIT_USAGE)
+    info = doc.get("info") if isinstance(doc, dict) and isinstance(doc.get("info"), dict) else {}
+    title = str(info.get("title") or info.get("name") or "")
+    if not name:
+        name = ref_slug(title or Path(filename).stem, "api")[:48].strip("-") or "api"
+    if not API_NAME.fullmatch(name):
+        die("--name is lowercase letters, digits and dashes (at most 48)", EXIT_USAGE)
+    if name == "backend":
+        die("the name `backend` is taken by this project's own API contract: choose another with --name", EXIT_USAGE)
+    old = next((a for a in manifest["apis"] if a["name"] == name), None)
+    where = label  # a link that led to the document beside a documentation page is written down as where the document is
+    if old and old.get("source") != where:
+        say(warn(f"  {name} was imported from {old.get('source', 'somewhere else')}; this replaces it (give --name to keep both)"))
+    before = set()
+    if old and old.get("kind") in ("openapi", "swagger", "postman"):
+        before = {(o["method"], api_norm(o["path"])) for o in api_read(old)[2]}
+    folder = ROOT / API_DIR / name
+    if old:
+        for key in ("file", "index", "text"):
+            gone = api_path(old, key)
+            if gone is not None:
+                with contextlib.suppress(OSError):
+                    gone.unlink()
+    folder.mkdir(parents=True, exist_ok=True)
+    entry: dict = {"name": name, "kind": kind}
+    text_name = ""
+    if kind == "document":
+        stem = ref_slug(Path(filename).stem, "guide")
+        stored = f"{stem}{suffix}"
+        if suffix in (".md", ".markdown", ".txt", ".rst"):
+            data = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+        (folder / stored).write_bytes(data)
+        if suffix in (".pdf", ".docx"):
+            text, how = extract_source(folder / stored)
+            if text:
+                text_name = f"{stem}.txt"
+                (folder / text_name).write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+            else:
+                say(warn(f"  no text could be read from {filename} ({how}): the agent will have to read the file itself"))
+    else:
+        data = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+        stored = ("postman" if kind == "postman" else "swagger" if kind == "swagger" else "openapi") + (".yaml" if suffix in (".yaml", ".yml") else ".json")
+        (folder / stored).write_bytes(data)
+    entry["file"] = f"{name}/{stored}"
+    entry["source"] = where
+    entry.update({"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    if text_name:
+        entry.update({"text": f"{name}/{text_name}", "textSha256": hashlib.sha256((folder / text_name).read_bytes()).hexdigest()})
+    ops: list = []
+    if kind in ("openapi", "swagger", "postman") and indexed and doc is not None:
+        spec = str(doc.get("openapi") or doc.get("swagger") or (info.get("schema", "").rsplit("/", 2)[-2] if kind == "postman" and "/" in str(info.get("schema", "")) else ""))
+        ops = api_ops(doc, kind)
+        entry.update({"title": title or name, "version": str(info.get("version", "")), "spec": spec, "servers": api_servers(doc, kind), "auth": api_auth(doc, kind), "operations": len(ops), "indexed": True})
+        entry["index"] = f"{name}/endpoints.md"
+        api_write(folder / "endpoints.md", api_index_text(entry, doc, ops))
+    elif kind in ("openapi", "swagger"):
+        entry.update({"title": title or name, "indexed": False})
+    manifest["apis"] = [a for a in manifest["apis"] if a["name"] != name] + [entry]
+    after = {(o["method"], api_norm(o["path"])) for o in ops}
+    return entry, ([f"+ {m} {p}" for m, p in sorted(after - before)] + [f"- {m} {p}" for m, p in sorted(before - after)]) if old else []
+
+
+def api_describe(e: dict) -> str:
+    if e.get("kind") == "document":
+        return "a guide, " + f"{e.get('bytes', 0):,} bytes"
+    spec = f"{API_KINDS.get(e.get('kind', ''), 'API')} {e.get('spec', '')}".strip()
+    return f"{spec}, \"{e.get('title', e['name'])}\"" + (f" {e['version']}" if e.get("version") else "") + (f", {e['operations']} operations" if "operations" in e else ", not indexed")
+
+
+def api_import(args: argparse.Namespace) -> int:
+    sources = list(args.source or [])
+    if not sources:
+        die("name what to import: an OpenAPI or Swagger file (.json, .yaml, .yml), a Postman collection, a link to one, or a guide (.pdf, .docx, .md, .txt)", EXIT_USAGE)
+    if args.name and len(sources) > 1:
+        die("--name names one import: leave it out when importing several", EXIT_USAGE)
+    manifest = api_load()
+    made = []
+    for given in sources:
+        made.append(api_import_one(given, args.name or "", manifest))
+        api_save(manifest)  # one at a time: a later source that cannot be read does not leave the earlier files unrecorded
+    say(ok(f"imported {len(made)} API document(s) into {API_DIR}/:"))
+    for e, changes in made:
+        say(f"  {e['name']}: {api_describe(e)}")
+        say(dim(f"    {API_DIR}/{e['file']}   (the document)"))
+        if e.get("index"):
+            say(dim(f"    {API_DIR}/{e['index']}   (the operation index: generated, read it first)"))
+        if e.get("servers"):
+            say(dim("    servers: " + ", ".join(e["servers"])))
+        if e.get("auth"):
+            say(dim("    auth: " + ", ".join(e["auth"])))
+        if changes:
+            say(f"    changed since the last import: {len([c for c in changes if c[0] == '+'])} added, {len([c for c in changes if c[0] == '-'])} removed")
+            for line in changes[:12]:
+                say(dim(f"      {line}"))
+            if len(changes) > 12:
+                say(dim(f"      ... and {len(changes) - 12} more"))
+    say("Next: commit them with the spec (an agent may not edit them), list what a feature may call with `./scripts/sdlc api list`,")
+    say("and name the operations a feature calls in the PRD's API integration section (`./scripts/sdlc spec <requirements>` drafts it from the document and these).")
+    return EXIT_OK
+
+
+# ---- check, sync, list, show
+
+def api_check(cfg: dict) -> tuple:
+    """(problems, a summary line). Every file in the manifest exists and is what was imported, and every generated index is current."""
+    problems: list = []
+    path = ROOT / API_DIR / API_MANIFEST
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [f"{rel(path)} is not valid JSON: import the API documents again"], ""
+        if not isinstance(data, dict) or not isinstance(data.get("apis"), list):
+            return [f"{rel(path)} has no `apis` list: import the API documents again"], ""
+    entries = api_load()["apis"]
+    seen: set = set()
+    operations = 0
+    for e in entries:
+        name = e["name"]
+        if not API_NAME.fullmatch(name) or name in seen:
+            problems.append(f"{API_MANIFEST} has an unusable or repeated name {name!r}")
+            continue
+        seen.add(name)
+        for key in ("file", "index", "text"):
+            if e.get(key) is not None and (not isinstance(e[key], str) or not API_FILE.fullmatch(e[key]) or not e[key].startswith(name + "/")):
+                problems.append(f"{API_MANIFEST}: {name} lists a {key} with an unusable name")
+        main = api_path(e, "file")
+        if main is None or not main.is_file():
+            problems.append(f"{API_DIR}/{e.get('file')} is listed for {name} but missing (or its name is not usable): import it again")
+            continue
+        if hashlib.sha256(main.read_bytes()).hexdigest() != e.get("sha256"):
+            problems.append(f"{API_DIR}/{e['file']} is not what {API_MANIFEST} recorded (edited or replaced): import the document again so the record matches")
+            continue
+        if e.get("text"):
+            text = api_path(e, "text")
+            if text is None or not text.is_file() or hashlib.sha256(text.read_bytes()).hexdigest() != e.get("textSha256"):
+                problems.append(f"{API_DIR}/{e['text']} is missing or not what was extracted: import the document again")
+        if e.get("kind") in ("openapi", "swagger", "postman") and e.get("indexed", True):
+            doc, kind, ops, why = api_read(e)
+            if doc is None:
+                problems.append(f"{API_DIR}/{e['file']} cannot be read as an API document ({why}): import it again")
+                continue
+            operations += len(ops)
+            index = api_path(e, "index")
+            if index is None or not index.is_file() or index.read_text(encoding="utf-8") != api_index_text(e, doc, ops):
+                problems.append(f"{API_DIR}/{e.get('index')} is not what {e['file']} produces: run ./scripts/sdlc api sync (and never edit a generated file)")
+    folder = ROOT / API_DIR
+    for child in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if child.is_dir() and child.name not in seen:
+            problems.append(f"{API_DIR}/{child.name}/ is not listed in {API_MANIFEST}: import it with `api import`, or delete it")
+    own = (cfg.get("api") or {}).get("contract")
+    summary = (f"api: {len(entries)} document(s), {operations} operation(s) indexed, every file as imported" if entries
+               else "api: no API documentation imported" + (f" (this project's own backend contract, {own}, is the API its screens use)" if own and (ROOT / own).is_file() else ""))
+    return problems, summary
+
+
+def api_sync() -> int:
+    manifest = api_load()
+    for e in manifest["apis"]:
+        if e.get("kind") not in ("openapi", "swagger", "postman") or not e.get("indexed", True):
+            continue
+        doc, kind, ops, why = api_read(e)
+        if doc is None:
+            say(bad(f"{e['name']}: {why}"))
+            return EXIT_FAIL
+        target = api_path(e, "index")
+        if target is None:
+            say(bad(f"{e['name']}: the recorded index name is not usable: import the document again"))
+            return EXIT_FAIL
+        content = api_index_text(e, doc, ops)
+        if target.is_file() and target.read_text(encoding="utf-8") == content:
+            say(f"{rel(target)}: already in sync")
+            continue
+        api_write(target, content)
+        say(ok(f"{rel(target)}: written from {e['file']}"))
+    return EXIT_OK
+
+
+def api_list(cfg: dict, args: argparse.Namespace) -> int:
+    sources = [s for s in api_sources(cfg) if not args.name or s["name"] == args.name]
+    if not sources:
+        say(dim("No API documentation" + (f" named {args.name}" if args.name else "") + " yet: `./scripts/sdlc api import <file or link>` adds some."))
+        return EXIT_OK
+    needle = (args.grep or "").lower()
+    shown = 0
+    for s in sources:
+        e = s["entry"]
+        what = "this project's own backend contract" if s["name"] == "backend" else api_describe(e)
+        say(c(s["name"], "1") + dim("  " + what + (f"   servers: {', '.join(e['servers'])}" if e.get("servers") else "")))
+        if s["doc"] is None:
+            say(dim("  " + (s["why"] or "a guide: it has no machine-readable operations") + ("" if s["name"] == "backend" else f"   ({API_DIR}/{e['file']})")))
+            continue
+        heading = ""
+        for line in api_op_lines(s["ops"], s["doc"], s["kind"]):
+            if line.startswith("## "):
+                heading = line
+            elif line and (not needle or needle in line.lower()):
+                if heading:
+                    say(heading)
+                    heading = ""
+                say(line)
+                shown += 1
+        say("")
+    if needle and not shown:
+        say(dim(f"nothing documented matches {args.grep!r}"))
+    return EXIT_OK
+
+
+def api_show(cfg: dict, args: argparse.Namespace) -> int:
+    words = " ".join(args.source or []).split()
+    if len(words) != 2 or words[0].lower() not in API_METHODS:
+        die("name the operation: api show GET /pets/{petId}", EXIT_USAGE)
+    method, path = words[0].upper(), api_norm(words[1])
+    found = []
+    for s in api_sources(cfg):
+        if (args.name and s["name"] != args.name) or s["doc"] is None:
+            continue
+        bases = [""] + api_base_paths(s["doc"], s["kind"])
+        found += [(o, s) for o in s["ops"] if o["method"] == method and any(api_same_path(api_norm(b + o["path"]), path) for b in bases)]
+    if not found:
+        every = sorted({f"{o['method']} {o['path']}" for s in api_sources(cfg) if s["doc"] is not None for o in s["ops"]})
+        close = difflib.get_close_matches(f"{method} {words[1]}", every, n=4, cutoff=0.5)
+        say(bad(f"no documented operation {method} {words[1]}" + (f". Similar: {', '.join(close)}" if close else "")))
+        return EXIT_FAIL
+    for o, s in found:
+        say(api_show_text(o, s))
+    return EXIT_OK
+
+
+def cmd_api(cfg: dict, args: argparse.Namespace) -> int:
+    if not cfg.get("api"):
+        say(dim("This project has no screen (no web or mobile component), so it has no API documentation to integrate against: the API it serves is the contract in .ai/contract/."))
+        return EXIT_USAGE if args.action == "import" else EXIT_OK
+    if args.action == "import":
+        return api_import(args)
+    if args.action == "sync":
+        return api_sync()
+    if args.action == "list":
+        return api_list(cfg, args)
+    if args.action == "show":
+        return api_show(cfg, args)
+    problems, summary = api_check(cfg)
+    if problems:
+        say(bad(f"{len(problems)} API documentation problem(s):"))
+        for p in problems[:40]:
+            say(f"  - {p}")
+        say("The documentation is what the screens integrate against (rule: .ai/rules/api-integration.md): import it again rather than editing it.")
+        return EXIT_FAIL
+    say(ok(summary))
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sdlc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def common(sp: argparse.ArgumentParser, *, facts: bool = True) -> None:
+        sp.add_argument("--stage", help="only this stage")
+        sp.add_argument("--only", action="append", help="only this gate id (repeatable)")
+        sp.add_argument("--keep-going", action="store_true", help="do not stop at the first failing stage")
+        sp.add_argument("--label", help="label for the evidence folder")
+        if facts:
+            facts_opts(sp)
+
+    def facts_opts(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--feature", help="only this feature (FEAT-001 or its slug)")
+        sp.add_argument("--runtime", choices=["docker", "local", "none"], help="override runtime mode")
+        sp.add_argument("--no-runtime", action="store_true", help="do not start anything; probe already-running URLs")
+        sp.add_argument("--base-url", action="append", help="target=URL override, e.g. web=https://staging.example.com")
+        sp.add_argument("--provides", action="append", help="capability available without a runtime (e.g. db)")
+
+    sub.add_parser("setup")
+    sub.add_parser("doctor")
+    common(sub.add_parser("gates"), facts=False)
+    f = sub.add_parser("facts")
+    facts_opts(f)
+    f.add_argument("--label")
+    common(sub.add_parser("verify"))
+    lp = sub.add_parser("loop")
+    common(lp)
+    lp.add_argument("--max", type=int, help="override max iterations")
+    lp.add_argument("--agent", help="agent command (reads the prompt on stdin) or an agent's name (see `sdlc agent`); '' = human in the loop")
+    ft = sub.add_parser("feature")
+    ft.add_argument("name", help="FEAT-001, a slug, or a new feature name")
+    ft.add_argument("--brief", help="one-paragraph description for the agent to draft the PRD from")
+    ft.add_argument("--skip-code", action="store_true")
+    ft.add_argument("--deploy", metavar="ENV", help="deploy to ENV after verification passes")
+    ft.add_argument("--max", type=int)
+    ft.add_argument("--agent")
+    ft.add_argument("--allow-dirty", action="store_true")
+    ft.add_argument("--skip-baseline", action="store_true")
+    common(ft, facts=False)
+    im = sub.add_parser("implement")
+    im.add_argument("name", help="FEAT-001 or its slug; its prd.md and acceptance.json must be finished")
+    im.add_argument("--agent", help="agent command (reads the prompt on stdin) or an agent's name (see `sdlc agent`); overrides your choice")
+    im.add_argument("--max", type=int, help="override max heal iterations")
+    im.add_argument("--allow-dirty", action="store_true", help="proceed with uncommitted changes outside the spec")
+    im.add_argument("--skip-baseline", action="store_true", help="do not run the gates before the agent starts")
+    im.add_argument("--dry-run", action="store_true", help="validate, write the prompt, print the agent command; run nothing")
+    common(im)
+    sp = sub.add_parser("spec")
+    sp.add_argument("source", help="requirements document: .pdf, .docx, .md or .txt")
+    sp.add_argument("--name", help="feature slug for the spec folder, such as user-login (default: the feature named in the PRD's title, not the file name)")
+    sp.add_argument("--focus", help="cover only this part of the document, e.g. 'the login flow (section 3)'")
+    sp.add_argument("--agent", help="agent command (reads the prompt on stdin) or an agent's name (see `sdlc agent`); overrides your choice")
+    sp.add_argument("--allow-dirty", action="store_true", help="proceed with uncommitted changes")
+    sp.add_argument("--dry-run", action="store_true", help="extract the text, write the prompt, print the agent command; run nothing")
+    sp.add_argument("--max-attempts", type=int, default=3, help="how many times the agent may fix an invalid draft")
+    sp.add_argument("--design", action="append", metavar="FILE_OR_LINK", help="the design the feature serves (an image, a PDF or a Figma link): imported into the feature's design/ folder like `design import`, and shown to the agent; repeatable")
+    sp.add_argument("--api", action="append", metavar="FILE_OR_LINK", help="API documentation the feature integrates with (an OpenAPI/Swagger file, a Postman collection, a link or a guide): imported first, like `api import`; repeatable")
+    ag = sub.add_parser("agent")  # list the AI agents (installed or not) and choose one for this machine
+    ag.add_argument("choice", nargs="?", help="an agent's name (see the list), 'custom' or 'none'; leave out to list and choose")
+    ag.add_argument("--command", dest="agent_command", help="with 'custom': the command that reads the prompt on stdin")
+    ag.add_argument("--list", action="store_true", help="only list, never ask")
+    ag.add_argument("--reset", action="store_true", help="forget your choice and use the project default again")
+    sub.add_parser("sync")
+    ob = sub.add_parser("onboard")
+    ob.add_argument("--agent", help="agent command (reads the prompt on stdin) or an agent's name (see `sdlc agent`); overrides your choice")
+    ob.add_argument("--force", action="store_true", help="redraft files that already exist (your versions are kept in the evidence folder)")
+    ob.add_argument("--allow-dirty", action="store_true", help="proceed with uncommitted changes")
+    ob.add_argument("--dry-run", action="store_true", help="write the prompt and print the agent command; run nothing")
+    ob.add_argument("--max-attempts", type=int, default=3, help="how many times the agent may fix an invalid draft")
+    bl = sub.add_parser("baseline")
+    bl.add_argument("--tighten", action="store_true", help="lock in gates that failed at the baseline and pass now (never loosens)")
+    bl.add_argument("--force", action="store_true", help="record everything again from scratch: every current failure becomes the new normal")
+    nw = sub.add_parser("new")
+    nw.add_argument("slug", help="a short feature name such as user-login (not a document: use `spec` for requirements.pdf)")
+    nw.add_argument("--title")
+    dp = sub.add_parser("deploy")
+    dp.add_argument("environment")
+    dp.add_argument("--tag")
+    sc = sub.add_parser("secrets")
+    sc.add_argument("--update-baseline", action="store_true", help="adopted projects: record the secrets that are already here as known")
+    de = sub.add_parser("design")
+    de.add_argument("action", nargs="?", choices=["check", "sync", "import"], default="check",
+                    help="check: the gate (default); sync: write the files generated from the tokens; import: bring in a design (PDF, image or Figma link)")
+    de.add_argument("source", nargs="*", help="import: image files, PDFs or Figma links")
+    de.add_argument("--feature", help="import: the feature whose screens these are (FEAT-001): saved in its design/ folder")
+    de.add_argument("--project", action="store_true", help="import: a style guide for the whole project: saved in .ai/design/references/")
+    de.add_argument("--name", help="import: file name to save as (lowercase letters, digits, dashes)")
+    de.add_argument("--pages", help="import a PDF: a page or range, such as 3 or 2-5 (default: the first 20 pages)")
+    de.add_argument("--dpi", type=int, default=150, help="import a PDF: resolution of the pictures (72 to 300)")
+    de.add_argument("--scale", type=float, default=2, help="import a Figma frame: export scale (0.5 to 4)")
+    de.add_argument("--node", action="append", help="import a Figma link: a frame's node id (1:2), repeatable")
+    de.add_argument("--variables", action="store_true", help="import a Figma link: also propose tokens from its variables (Enterprise plans)")
+    ap = sub.add_parser("api")
+    ap.add_argument("action", nargs="?", choices=["check", "import", "list", "show", "sync"], default="check",
+                    help="check: the gate (default); import: bring in API documentation; list: the documented operations; show: one operation with its types; sync: rewrite the generated indexes")
+    ap.add_argument("source", nargs="*", help="import: OpenAPI/Swagger files (.json .yaml .yml), Postman collections, links to them, or guides (.pdf .docx .md .txt); show: METHOD /path")
+    ap.add_argument("--name", help="import: the name to save it under (lowercase letters, digits, dashes); list and show: only this API")
+    ap.add_argument("--grep", help="list: only the operations whose line contains this text")
+    sub.add_parser("up")
+    sub.add_parser("down")
+    sub.add_parser("report")
+    return p
+
+
+COMMANDS = {
+    "setup": cmd_setup, "doctor": cmd_doctor, "agent": cmd_agent, "gates": cmd_gates, "facts": cmd_facts, "verify": cmd_verify, "loop": cmd_loop,
+    "feature": cmd_feature, "spec": cmd_spec, "implement": cmd_implement, "sync": cmd_sync, "onboard": cmd_onboard, "baseline": cmd_baseline, "new": cmd_new, "deploy": cmd_deploy, "secrets": cmd_secrets, "design": cmd_design, "api": cmd_api, "up": cmd_up, "down": cmd_down, "report": cmd_report,
+}
+
+
+def main(argv: list | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_config()
+    for name, default in (("runtime", None), ("no_runtime", False), ("base_url", None), ("provides", None), ("feature", None),
+                           ("allow_dirty", False), ("skip_baseline", False), ("dry_run", False), ("agent", None), ("max", None)):
+        if not hasattr(args, name):
+            setattr(args, name, default)
+    try:
+        return COMMANDS[args.command](cfg, args)
+    except KeyboardInterrupt:
+        say(warn("\ninterrupted"))
+        return EXIT_HUMAN
+
+
+if __name__ == "__main__":
+    sys.exit(main())
