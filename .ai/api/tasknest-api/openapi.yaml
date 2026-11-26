@@ -1,0 +1,181 @@
+openapi: 3.0.3
+info:
+  title: TaskNest API
+  version: 1.0.0
+  description: Dummy API for testing. Not a real service.
+servers:
+  - url: https://api.tasknest.example.com/v1
+security:
+  - bearerAuth: []
+tags: [{name: Auth}, {name: Tasks}]
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoginResponse'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /tasks:
+    get:
+      tags: [Tasks]
+      operationId: listTasks
+      parameters:
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/TaskStatus'}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: One page of the user's tasks, newest first
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TaskPage'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/ServerError'}
+    post:
+      tags: [Tasks]
+      operationId: createTask
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TaskCreate'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Task'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/ServerError'}
+  /tasks/{taskId}:
+    parameters:
+      - {name: taskId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      tags: [Tasks]
+      operationId: getTask
+      responses:
+        '200':
+          description: Task
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Task'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/ServerError'}
+    patch:
+      tags: [Tasks]
+      operationId: updateTask
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TaskUpdate'}
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Task'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/ServerError'}
+    delete:
+      tags: [Tasks]
+      operationId: deleteTask
+      responses:
+        '204': {description: Deleted}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/ServerError'}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
+  responses:
+    ValidationError:
+      description: Invalid input
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Unauthorized:
+      description: Bad credentials, or missing or expired token
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    NotFound:
+      description: Task not found
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    ServerError:
+      description: Unexpected error
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+  schemas:
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: {type: string, format: email, example: demo@example.com}
+        password: {type: string, minLength: 8, example: Demo@1234}
+    LoginResponse:
+      type: object
+      required: [token, user]
+      properties:
+        token: {type: string, example: dummy.jwt.token}
+        user: {$ref: '#/components/schemas/User'}
+    User:
+      type: object
+      required: [id, name, email]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string, example: Demo User}
+        email: {type: string, format: email}
+    TaskStatus:
+      type: string
+      enum: [open, done]
+    Task:
+      type: object
+      required: [id, title, status, createdAt]
+      properties:
+        id: {type: string, format: uuid, example: 3fa85f64-5717-4562-b3fc-2c963f66afa6}
+        title: {type: string, maxLength: 80, example: Buy groceries}
+        description: {type: string, maxLength: 500, example: Milk and bread}
+        dueDate: {type: string, format: date, example: '2026-12-05'}
+        status: {$ref: '#/components/schemas/TaskStatus'}
+        createdAt: {type: string, format: date-time, example: '2026-11-26T10:00:00Z'}
+    TaskCreate:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 80}
+        description: {type: string, maxLength: 500}
+        dueDate: {type: string, format: date}
+    TaskUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        title: {type: string, minLength: 1, maxLength: 80}
+        description: {type: string, maxLength: 500}
+        dueDate: {type: string, format: date}
+        status: {$ref: '#/components/schemas/TaskStatus'}
+    TaskPage:
+      type: object
+      required: [items, page, limit, total]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/Task'}}
+        page: {type: integer}
+        limit: {type: integer}
+        total: {type: integer}
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: string, example: VALIDATION_ERROR}
+        message: {type: string, example: Title is required}
