@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "apis": [
+    {
+      "name": "tasknest-api",
+      "kind": "openapi",
+      "file": "tasknest-api/openapi.yaml",
+      "source": "scaffold_api.yaml",
+      "bytes": 6379,
+      "sha256": "2c34aab2b1d02efa10448ae4d290b641ca788c54bb73c1ae1bb2bc2745a87c46",
+      "title": "TaskNest API",
+      "version": "1.0.0",
+      "spec": "3.0.3",
+      "servers": [
+        "https://api.tasknest.example.com/v1"
+      ],
+      "auth": [
+        "bearerAuth (http bearer)"
+      ],
+      "operations": 6,
+      "indexed": true,
+      "index": "tasknest-api/endpoints.md"
+    }
+  ]
+}
