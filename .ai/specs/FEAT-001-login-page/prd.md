@@ -1,6 +1,6 @@
 # FEAT-001: Login Page
 
-Status: Draft
+Status: Accepted
 
 ## 1. Objective
 Let a user of the mobile app sign in with a username and password, and take them to a Home screen that welcomes them once they are signed in.
