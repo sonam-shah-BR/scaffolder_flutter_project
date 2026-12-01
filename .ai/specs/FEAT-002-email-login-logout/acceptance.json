@@ -1,0 +1,419 @@
+{
+  "feature": "FEAT-002",
+  "checks": [
+    {
+      "id": "CHK-001",
+      "name": "The app opens on Login when no token is stored",
+      "covers": [
+        "AC-001"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-001\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-002",
+      "name": "An invalid email is refused without a request",
+      "covers": [
+        "AC-002"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-002\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-003",
+      "name": "An empty or blank email is refused without a request",
+      "covers": [
+        "AC-003"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-003\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-004",
+      "name": "A 7-character password is refused without a request",
+      "covers": [
+        "AC-004"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-004\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-005",
+      "name": "An empty password is refused without a request",
+      "covers": [
+        "AC-005"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-005\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-006",
+      "name": "An 8-character password with a valid email sends one sign-in request",
+      "covers": [
+        "AC-006"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-006\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-007",
+      "name": "While signing in the button shows progress and sends no second request",
+      "covers": [
+        "AC-007"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-007\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-008",
+      "name": "A 401 shows Incorrect email or password and keeps the email",
+      "covers": [
+        "AC-008"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-008\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-009",
+      "name": "A 400, server error, timeout or no connection shows Could not sign in",
+      "covers": [
+        "AC-009"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-009\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-010",
+      "name": "Valid credentials open My tasks",
+      "covers": [
+        "AC-010"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-010\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-011",
+      "name": "The password can be shown and hidden",
+      "covers": [
+        "AC-011"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-011\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-012",
+      "name": "Forgot password shows its message and stays on Login",
+      "covers": [
+        "AC-012"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-012\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-013",
+      "name": "A stored token skips Login after a restart",
+      "covers": [
+        "AC-013"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/session_test.dart --plain-name \"AC-013\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-014",
+      "name": "Back on My tasks does not return to Login",
+      "covers": [
+        "AC-014"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/my_tasks_page_test.dart --plain-name \"AC-014\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-015",
+      "name": "Log out from the overflow menu opens Login",
+      "covers": [
+        "AC-015"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/my_tasks_page_test.dart --plain-name \"AC-015\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-016",
+      "name": "After logout a restart opens Login",
+      "covers": [
+        "AC-016"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/session_test.dart --plain-name \"AC-016\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-017",
+      "name": "Back after logout does not return to My tasks",
+      "covers": [
+        "AC-017"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/my_tasks_page_test.dart --plain-name \"AC-017\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-018",
+      "name": "Open greeting from the overflow menu shows the Hello screen",
+      "covers": [
+        "AC-018"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/my_tasks_page_test.dart --plain-name \"AC-018\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-019",
+      "name": "A 401 after login opens Login with Session expired",
+      "covers": [
+        "AC-019"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/session_test.dart --plain-name \"AC-019\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-020",
+      "name": "After a session expires a restart opens Login",
+      "covers": [
+        "AC-020"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/session_test.dart --plain-name \"AC-020\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-021",
+      "name": "Every tappable control is at least 48 dp",
+      "covers": [
+        "AC-021"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/my_tasks_page_test.dart --plain-name \"AC-021\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-022",
+      "name": "Login follows a 200% system text size without overflow",
+      "covers": [
+        "AC-022"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/sign_in_page_test.dart --plain-name \"AC-022\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-023",
+      "name": "The password and the token are never logged",
+      "covers": [
+        "AC-023"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/session_test.dart --plain-name \"AC-023\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    }
+  ]
+}
