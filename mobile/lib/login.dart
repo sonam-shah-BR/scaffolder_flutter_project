@@ -1,11 +1,12 @@
 /// The longest username that is accepted, counted after trimming.
 const int maxUsernameLength = 50;
 
-/// The message for an unusable [username], or `null` when it can be used. Surrounding spaces are ignored.
+/// The message for an unusable [username], or `null` when it can be used. Surrounding spaces are ignored. The length
+/// is counted in Unicode code points, so an emoji counts as one character, not two UTF-16 units.
 String? usernameError(String username) {
   final trimmed = username.trim();
   if (trimmed.isEmpty) return 'Enter your username';
-  if (trimmed.length > maxUsernameLength) {
+  if (trimmed.runes.length > maxUsernameLength) {
     return 'Username must be 50 characters or fewer';
   }
   return null;

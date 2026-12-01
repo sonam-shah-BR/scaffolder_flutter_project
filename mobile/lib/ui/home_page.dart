@@ -22,22 +22,25 @@ class HomePage extends StatelessWidget {
         automaticallyImplyLeading: false,
       ),
       body: Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(Tokens.spaceLg),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              HelloCard(message: 'Welcome, $username!'),
-              const SizedBox(height: Tokens.spaceLg),
-              FilledButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => HelloPage(title: title),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: Tokens.sizeContent),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                HelloCard(message: 'Welcome, $username!'),
+                const SizedBox(height: Tokens.spaceLg),
+                FilledButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => HelloPage(title: title),
+                    ),
                   ),
+                  child: const Text('Open greeting'),
                 ),
-                child: const Text('Open greeting'),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
