@@ -6,17 +6,18 @@ Status: Draft
 Let a user of the mobile app sign in with a username and password, and take them to a Home screen that welcomes them once they are signed in.
 
 ## 2. User stories & acceptance criteria
-- **AC-001** Given the mobile app has launched, when its first screen shows, then it is the login screen: the heading `Log in`, a `Username` field, a `Password` field, a `Log in` button and a `Forgot password?` link.
-- **AC-002** Given the login screen is showing, when the user taps `Log in` with the username empty or only spaces, then the screen shows `Enter your username` under the username field and no sign-in is attempted.
-- **AC-003** Given the login screen is showing, when the user taps `Log in` with the password empty, then the screen shows `Enter your password` under the password field and no sign-in is attempted.
-- **AC-004** Given the login screen is showing, when the user taps `Log in` with a username longer than 50 characters, then the screen shows `Username must be 50 characters or fewer` and no sign-in is attempted.
-- **AC-005** Given the login screen is showing, when the user signs in with the username `demo` and the password `demo1234`, then the Home screen shows `Welcome, demo!`.
-- **AC-006** Given the login screen is showing, when the user signs in with a username and password that are not accepted, then the screen stays on the login screen and shows `Incorrect username or password`.
-- **AC-007** Given the user has tapped `Log in` with valid input, while the sign-in is in progress, then the button shows a progress indicator instead of its label and tapping it again starts no second sign-in.
+AC-001 to AC-007, AC-010 and AC-011 are retired: FEAT-002 (Email Login and Logout) replaces them. AC-008 and AC-009 stay.
+- ~~**AC-001** Given the mobile app has launched, when its first screen shows, then it is the login screen: the heading `Log in`, a `Username` field, a `Password` field, a `Log in` button and a `Forgot password?` link.~~ Retired: replaced by FEAT-002 AC-001.
+- ~~**AC-002** Given the login screen is showing, when the user taps `Log in` with the username empty or only spaces, then the screen shows `Enter your username` under the username field and no sign-in is attempted.~~ Retired: replaced by FEAT-002 AC-002 and AC-003.
+- ~~**AC-003** Given the login screen is showing, when the user taps `Log in` with the password empty, then the screen shows `Enter your password` under the password field and no sign-in is attempted.~~ Retired: replaced by FEAT-002 AC-005.
+- ~~**AC-004** Given the login screen is showing, when the user taps `Log in` with a username longer than 50 characters, then the screen shows `Username must be 50 characters or fewer` and no sign-in is attempted.~~ Retired: replaced by FEAT-002 AC-002 (email replaces username; no 50-character limit).
+- ~~**AC-005** Given the login screen is showing, when the user signs in with the username `demo` and the password `demo1234`, then the Home screen shows `Welcome, demo!`.~~ Retired: replaced by FEAT-002 AC-006 and AC-010.
+- ~~**AC-006** Given the login screen is showing, when the user signs in with a username and password that are not accepted, then the screen stays on the login screen and shows `Incorrect username or password`.~~ Retired: replaced by FEAT-002 AC-008.
+- ~~**AC-007** Given the user has tapped `Log in` with valid input, while the sign-in is in progress, then the button shows a progress indicator instead of its label and tapping it again starts no second sign-in.~~ Retired: replaced by FEAT-002 AC-007.
 - **AC-008** Given the login screen is showing, when it first appears, then the password is hidden; when the user taps `Show password` it is shown; when the user then taps `Hide password` it is hidden again.
 - **AC-009** Given the login screen is showing, when the user taps `Forgot password?`, then the screen shows the message `Password reset is not available yet.` and stays on the login screen.
-- **AC-010** Given the user has signed in and the Home screen is showing, when the user taps `Open greeting`, then the Hello screen from FEAT-000 shows `Hello, World!`.
-- **AC-011** Given the user has signed in and the Home screen is showing, when the user presses Back, then the app does not return to the login screen.
+- ~~**AC-010** Given the user has signed in and the Home screen is showing, when the user taps `Open greeting`, then the Hello screen from FEAT-000 shows `Hello, World!`.~~ Retired: replaced by FEAT-002 AC-018.
+- ~~**AC-011** Given the user has signed in and the Home screen is showing, when the user presses Back, then the app does not return to the login screen.~~ Retired: replaced by FEAT-002 AC-014.
 
 ## 3. Permissions & roles
 None: the login screen is public. Only the Home screen depends on having signed in, and it is reached only through a successful sign-in.
