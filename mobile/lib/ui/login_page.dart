@@ -44,6 +44,7 @@ class _LoginPageState extends State<LoginPage> {
     if (!mounted) return;
 
     if (accepted) {
+      ScaffoldMessenger.of(context).clearSnackBars();
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
           builder: (_) => HomePage(username: username, title: widget.title),
@@ -58,9 +59,11 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   void _forgotPassword() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Password reset is not available yet.')),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text('Password reset is not available yet.')),
+      );
   }
 
   @override

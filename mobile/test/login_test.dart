@@ -26,6 +26,17 @@ void main() {
       );
     });
 
+    test('counts an emoji as one character (accepts 50)', () {
+      expect(usernameError('\u{1F600}' * maxUsernameLength), isNull);
+    });
+
+    test('counts an emoji as one character (rejects 51)', () {
+      expect(
+        usernameError('\u{1F600}' * (maxUsernameLength + 1)),
+        'Username must be 50 characters or fewer',
+      );
+    });
+
     test('measures the length after trimming', () {
       expect(usernameError('  ${'a' * maxUsernameLength}  '), isNull);
     });
