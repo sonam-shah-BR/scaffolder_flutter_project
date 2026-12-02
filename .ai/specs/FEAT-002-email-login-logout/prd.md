@@ -1,6 +1,6 @@
 # FEAT-002: Email Login and Logout
 
-Status: Draft (generated from scaffold_requirements.pdf; a human must review it before implementation)
+Status: Accepted (generated from scaffold_requirements.pdf; reviewed 2026-12-02: all assumptions accepted as drafted)
 
 ## 1. Objective
 Let a TaskNest user sign in with their email and password against the TaskNest API, stay signed in between launches, sign out, and be sent back to Login when their session expires. This replaces FEAT-001's username sign-in and its local stand-in with the real API.
@@ -107,6 +107,10 @@ See `acceptance.json`. Every criterion is proven by a named Flutter test (`flutt
 1. After sign-in the app opens a `My tasks` shell (title, overflow menu with `Log out`, empty body). The task-list feature fills it later.
 2. FEAT-001 parts that don't conflict with TaskNest are kept: the `Forgot password?` link and its message, the show/hide password toggle, the Hello screen, and no Back from the signed-in screen to Login. The username field, its messages, the `demo` stand-in and the Home screen are replaced.
 3. The design tokens are not changed: the existing accent and danger colours are used, not the mockups' `#3F51B5` and `#C62828`.
+4. Every ASSUMPTION (A1 to A13) is accepted as written.
+5. Q1 answered: FEAT-001 AC-001 to AC-007, AC-010 and AC-011 are retired in FEAT-001's spec (commit bac892e).
+6. Q2 answered: yes, a successful sign-in opens the empty `My tasks` screen until the task-list feature ships.
+7. Q3 answered: no, a 401 on Login always shows the fixed `Incorrect email or password`, never the API's `Error.message`.
 
 ## Assumptions & open questions
 - ASSUMPTION A1: The scope is §3 Login and the §7 rules (401 handling, touch targets, font scaling, no logging). §4 to §6 are separate features.
@@ -122,6 +126,6 @@ See `acceptance.json`. Every criterion is proven by a named Flutter test (`flutt
 - ASSUMPTION A11: The overflow button's accessible label is `More options`.
 - ASSUMPTION A12: No in-scope screen makes an authenticated request yet. AC-019 is proven by sending a request through the app's authenticated client to a stubbed API that answers 401.
 - ASSUMPTION A13: A sign-in request times out after 15 seconds.
-- Q1: FEAT-001 AC-001 to AC-007, AC-010 and AC-011 conflict with this feature. Should a person retire them in FEAT-001's spec (strike through) before FEAT-002 is implemented? Their checks will otherwise fail `verify`.
-- Q2: Is AC-010 right that a successful sign-in opens `My tasks` even though it has no content until the task-list feature ships?
-- Q3: Should the 401 message on Login ever use the API's `Error.message` instead of the fixed `Incorrect email or password`?
+- Q1 (answered, decision 5): FEAT-001 AC-001 to AC-007, AC-010 and AC-011 conflict with this feature. Should a person retire them in FEAT-001's spec (strike through) before FEAT-002 is implemented? Their checks will otherwise fail `verify`.
+- Q2 (answered, decision 6): Is AC-010 right that a successful sign-in opens `My tasks` even though it has no content until the task-list feature ships?
+- Q3 (answered, decision 7): Should the 401 message on Login ever use the API's `Error.message` instead of the fixed `Incorrect email or password`?
