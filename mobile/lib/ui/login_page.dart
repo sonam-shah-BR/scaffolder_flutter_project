@@ -1,18 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../login.dart';
+import '../api/tasknest_api.dart';
+import '../session.dart';
 import '../theme/tokens.dart';
-import 'home_page.dart';
+import '../validation.dart';
 
-/// The first screen: a username and password form. Valid input is checked by [signIn]; when it is accepted the Home
-/// screen replaces this one.
+/// Login: email and password, checked on `Sign in`, then sent to the TaskNest API through [session]. When the sign-in
+/// is accepted the session changes and the app shows `My tasks` in place of this screen.
 class LoginPage extends StatefulWidget {
-  const LoginPage({required this.signIn, required this.title, super.key});
+  const LoginPage({required this.session, super.key});
 
-  final SignIn signIn;
-
-  /// Passed on to the Home screen for the greeting screen it opens.
-  final String title;
+  final Session session;
 
   @override
   State<LoginPage> createState() => _LoginPageState();
@@ -20,41 +18,38 @@ class LoginPage extends StatefulWidget {
 
 class _LoginPageState extends State<LoginPage> {
   final GlobalKey<FormState> _form = GlobalKey<FormState>();
-  final TextEditingController _username = TextEditingController();
+  final TextEditingController _email = TextEditingController();
   final TextEditingController _password = TextEditingController();
   bool _passwordHidden = true;
   bool _busy = false;
-  String? _refused;
+  String? _failure;
 
   @override
   void dispose() {
-    _username.dispose();
+    _email.dispose();
     _password.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
     if (_busy) return;
-    setState(() => _refused = null);
+    setState(() => _failure = null);
     if (!(_form.currentState?.validate() ?? false)) return;
 
-    final username = _username.text.trim();
     setState(() => _busy = true);
-    final accepted = await widget.signIn.signIn(username, _password.text);
+    final result = await widget.session.signIn(
+      _email.text.trim(),
+      _password.text,
+    );
     if (!mounted) return;
 
-    if (accepted) {
-      ScaffoldMessenger.of(context).clearSnackBars();
-      await Navigator.of(context).pushReplacement(
-        MaterialPageRoute<void>(
-          builder: (_) => HomePage(username: username, title: widget.title),
-        ),
-      );
-      return;
-    }
     setState(() {
       _busy = false;
-      _refused = 'Incorrect username or password';
+      _failure = switch (result) {
+        LoginAccepted() => null,
+        LoginRefused() => 'Incorrect email or password',
+        LoginFailed() => 'Could not sign in. Try again.',
+      };
     });
   }
 
@@ -68,83 +63,98 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   Widget build(BuildContext context) {
-    final refused = _refused;
+    final theme = Theme.of(context);
+    final failure = _failure;
     return Scaffold(
-      appBar: AppBar(
-        title: Semantics(header: true, child: const Text('Log in')),
-      ),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(Tokens.spaceLg),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: Tokens.sizeContent),
-            child: Form(
-              key: _form,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextFormField(
-                    controller: _username,
-                    enabled: !_busy,
-                    decoration: const InputDecoration(labelText: 'Username'),
-                    textInputAction: TextInputAction.next,
-                    validator: (value) => usernameError(value ?? ''),
-                  ),
-                  const SizedBox(height: Tokens.spaceMd),
-                  TextFormField(
-                    controller: _password,
-                    enabled: !_busy,
-                    obscureText: _passwordHidden,
-                    decoration: InputDecoration(
-                      labelText: 'Password',
-                      suffixIcon: IconButton(
-                        tooltip: _passwordHidden
-                            ? 'Show password'
-                            : 'Hide password',
-                        icon: Icon(
-                          _passwordHidden
-                              ? Icons.visibility
-                              : Icons.visibility_off,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(Tokens.spaceLg),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: Tokens.sizeContent),
+              child: Form(
+                key: _form,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Semantics(
+                      header: true,
+                      child: Text(
+                        'TaskNest',
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.headlineMedium?.copyWith(
+                          color: theme.colorScheme.primary,
+                          fontWeight: Tokens.fontWeightSemibold,
                         ),
-                        onPressed: () =>
-                            setState(() => _passwordHidden = !_passwordHidden),
                       ),
                     ),
-                    textInputAction: TextInputAction.done,
-                    onFieldSubmitted: (_) => _submit(),
-                    validator: (value) => passwordError(value ?? ''),
-                  ),
-                  if (refused != null) ...[
+                    const SizedBox(height: Tokens.spaceXl),
+                    TextFormField(
+                      controller: _email,
+                      enabled: !_busy,
+                      decoration: const InputDecoration(labelText: 'Email'),
+                      keyboardType: TextInputType.emailAddress,
+                      autofillHints: const [AutofillHints.email],
+                      textInputAction: TextInputAction.next,
+                      validator: (value) => emailError(value ?? ''),
+                    ),
                     const SizedBox(height: Tokens.spaceMd),
-                    Semantics(
-                      liveRegion: true,
-                      child: Text(
-                        refused,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
+                    TextFormField(
+                      controller: _password,
+                      enabled: !_busy,
+                      obscureText: _passwordHidden,
+                      decoration: InputDecoration(
+                        labelText: 'Password',
+                        suffixIcon: IconButton(
+                          tooltip: _passwordHidden
+                              ? 'Show password'
+                              : 'Hide password',
+                          icon: Icon(
+                            _passwordHidden
+                                ? Icons.visibility
+                                : Icons.visibility_off,
+                          ),
+                          onPressed: () => setState(
+                            () => _passwordHidden = !_passwordHidden,
+                          ),
                         ),
                       ),
+                      autofillHints: const [AutofillHints.password],
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) => _submit(),
+                      validator: (value) => passwordError(value ?? ''),
+                    ),
+                    const SizedBox(height: Tokens.spaceLg),
+                    FilledButton(
+                      onPressed: _busy ? null : _submit,
+                      child: _busy
+                          ? const SizedBox.square(
+                              dimension: Tokens.spaceMd,
+                              child: CircularProgressIndicator(
+                                semanticsLabel: 'Signing in',
+                              ),
+                            )
+                          : const Text('Sign in'),
+                    ),
+                    if (failure != null) ...[
+                      const SizedBox(height: Tokens.spaceMd),
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          failure,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: Tokens.spaceSm),
+                    TextButton(
+                      onPressed: _busy ? null : _forgotPassword,
+                      child: const Text('Forgot password?'),
                     ),
                   ],
-                  const SizedBox(height: Tokens.spaceLg),
-                  FilledButton(
-                    onPressed: _busy ? null : _submit,
-                    child: _busy
-                        ? const SizedBox.square(
-                            dimension: Tokens.spaceMd,
-                            child: CircularProgressIndicator(
-                              semanticsLabel: 'Signing in',
-                            ),
-                          )
-                        : const Text('Log in'),
-                  ),
-                  const SizedBox(height: Tokens.spaceSm),
-                  TextButton(
-                    onPressed: _busy ? null : _forgotPassword,
-                    child: const Text('Forgot password?'),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
