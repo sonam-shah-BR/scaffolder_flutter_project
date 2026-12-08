@@ -1,0 +1,419 @@
+{
+  "feature": "FEAT-003",
+  "checks": [
+    {
+      "id": "CHK-001",
+      "name": "A loading state shows while the first page loads",
+      "covers": [
+        "AC-001"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-001\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-002",
+      "name": "The first page is requested with page 1, limit 20, no status, and the token",
+      "covers": [
+        "AC-002"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-002\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-003",
+      "name": "Rows show title, due date or No due date, and the done checkbox, in API order",
+      "covers": [
+        "AC-003"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-003\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-004",
+      "name": "No tasks shows No tasks yet and Add task",
+      "covers": [
+        "AC-004"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-004\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-005",
+      "name": "Add task and + show the not-available message",
+      "covers": [
+        "AC-005"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-005\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-006",
+      "name": "A failed first load shows Could not load tasks and Retry",
+      "covers": [
+        "AC-006"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-006\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-007",
+      "name": "Retry loads the tasks",
+      "covers": [
+        "AC-007"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-007\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-008",
+      "name": "The Open filter shows only open tasks",
+      "covers": [
+        "AC-008"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-008\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-009",
+      "name": "The Done filter shows only done tasks",
+      "covers": [
+        "AC-009"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-009\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-010",
+      "name": "Open or Done with no tasks shows the filtered-empty message",
+      "covers": [
+        "AC-010"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-010\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-011",
+      "name": "Back to All lists every task",
+      "covers": [
+        "AC-011"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-011\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-012",
+      "name": "Ticking an open task marks it done",
+      "covers": [
+        "AC-012"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-012\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-013",
+      "name": "Clearing a done task reopens it",
+      "covers": [
+        "AC-013"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-013\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-014",
+      "name": "A failed update reverts the checkbox and shows Could not update task",
+      "covers": [
+        "AC-014"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-014\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-015",
+      "name": "Under a filter a task whose status changed leaves the list",
+      "covers": [
+        "AC-015"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-015\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-016",
+      "name": "Scrolling to the end loads the next pages until all tasks are shown",
+      "covers": [
+        "AC-016"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-016\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-017",
+      "name": "A failed next page keeps the rows, shows a snackbar and retries on scroll",
+      "covers": [
+        "AC-017"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-017\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-018",
+      "name": "Pull to refresh reloads the first page with the selected filter",
+      "covers": [
+        "AC-018"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-018\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-019",
+      "name": "A failed refresh keeps the rows and shows Could not load tasks",
+      "covers": [
+        "AC-019"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-019\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-020",
+      "name": "A 401 while loading or updating tasks opens Login with Session expired",
+      "covers": [
+        "AC-020"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-020\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-021",
+      "name": "Every tappable control on My tasks is at least 48 dp",
+      "covers": [
+        "AC-021"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-021\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-022",
+      "name": "My tasks follows a 200% system text size without overflow",
+      "covers": [
+        "AC-022"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-022\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    },
+    {
+      "id": "CHK-023",
+      "name": "The token is never logged while loading and updating tasks",
+      "covers": [
+        "AC-023"
+      ],
+      "type": "cmd",
+      "cwd": "mobile",
+      "run": "flutter test test/ui/task_list_page_test.dart --plain-name \"AC-023\"",
+      "env": {
+        "FLUTTER_SUPPRESS_ANALYTICS": "true"
+      },
+      "stdoutContains": [
+        "All tests passed!"
+      ],
+      "timeoutSeconds": 600,
+      "expectExit": 0
+    }
+  ]
+}
