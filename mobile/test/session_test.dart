@@ -47,7 +47,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(response.statusCode, 401);
-    expect(api.requests.single.headers['authorization'], 'Bearer $testToken');
+    // The last request is this test's own; `My tasks` sent its first-page request before it.
+    expect(api.requests.last.headers['authorization'], 'Bearer $testToken');
     expect(signInButton, findsOneWidget);
     expect(myTasksTitle, findsNothing);
     expect(find.text('Session expired'), findsOneWidget);

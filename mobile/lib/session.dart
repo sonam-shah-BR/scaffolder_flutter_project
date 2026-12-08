@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'api/authorized_client.dart';
 import 'api/tasknest_api.dart';
+import 'api/tasks_api.dart';
 import 'token_store.dart';
 
 enum SessionStatus { loading, signedOut, signedIn }
@@ -32,6 +33,13 @@ class Session extends ChangeNotifier {
     inner: _httpClient,
     token: () => _token,
     onUnauthorized: () => unawaited(expire()),
+  );
+
+  /// The task operations, sent through [authorizedClient] with the same address and timeout as sign-in.
+  late final TasksApi tasks = TasksApi(
+    client: authorizedClient,
+    baseUrl: _api.baseUrl,
+    timeout: _api.timeout,
   );
 
   /// Reads the stored token: one means signed in, none means signed out.

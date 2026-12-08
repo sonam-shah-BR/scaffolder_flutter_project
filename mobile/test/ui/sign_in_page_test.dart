@@ -102,8 +102,9 @@ void main() {
 
     expect(find.text('Enter a valid email'), findsNothing);
     expect(find.text('Minimum 8 characters'), findsNothing);
-    expect(api.requests, hasLength(1));
-    final request = api.requests.single;
+    // Only sign-in requests: once signed in, `My tasks` loads its tasks (FEAT-003).
+    expect(api.loginRequests, hasLength(1));
+    final request = api.loginRequests.single;
     expect(request.method, 'POST');
     expect(request.url.toString(), '$testBaseUrl/auth/login');
     expect(request.headers['content-type'], startsWith('application/json'));

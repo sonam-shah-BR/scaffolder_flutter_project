@@ -29,5 +29,14 @@ ThemeData buildTheme(Brightness brightness) {
         side: BorderSide(color: colors.border),
       ),
     ),
+    // As in the mockups: a solid accent `+` circle, and outlined buttons (the unselected filters) outlined in accent.
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+      backgroundColor: scheme.primary,
+      foregroundColor: scheme.onPrimary,
+      shape: const CircleBorder(),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(side: BorderSide(color: scheme.primary)),
+    ),
   );
 }

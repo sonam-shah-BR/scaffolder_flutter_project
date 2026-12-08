@@ -3,6 +3,14 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+/// [path] (and [query], if any) under the API's [baseUrl], which may end in `/` or not.
+Uri apiEndpoint(Uri baseUrl, String path, [Map<String, String>? query]) {
+  final base = baseUrl.path.endsWith('/')
+      ? baseUrl.path.substring(0, baseUrl.path.length - 1)
+      : baseUrl.path;
+  return baseUrl.replace(path: '$base$path', queryParameters: query);
+}
+
 /// What `POST /auth/login` came to.
 sealed class LoginResult {
   const LoginResult();
@@ -39,12 +47,7 @@ class TaskNestApi {
   /// How long a request may take before it counts as failed.
   final Duration timeout;
 
-  Uri _endpoint(String path) {
-    final base = baseUrl.path.endsWith('/')
-        ? baseUrl.path.substring(0, baseUrl.path.length - 1)
-        : baseUrl.path;
-    return baseUrl.replace(path: '$base$path');
-  }
+  Uri _endpoint(String path) => apiEndpoint(baseUrl, path);
 
   /// `POST /auth/login` with a `LoginRequest`. Never throws: every outcome is a [LoginResult].
   Future<LoginResult> login({

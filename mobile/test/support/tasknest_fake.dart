@@ -52,13 +52,52 @@ http.Response loginAccepted() => jsonResponse(200, {
 http.Response errorResponse(int status, String code, String message) =>
     jsonResponse(status, {'code': code, 'message': message});
 
+/// A documented `Task`. [dueDate] is a `date` (`2026-12-05`) or `null` for none.
+Map<String, Object?> taskJson({
+  required String id,
+  required String title,
+  String status = 'open',
+  String? dueDate,
+}) => {
+  'id': id,
+  'title': title,
+  'description': 'Details of $title',
+  'dueDate': ?dueDate,
+  'status': status,
+  'createdAt': '2026-12-01T09:00:00Z',
+};
+
+/// `GET /tasks` 200: a documented `TaskPage`.
+http.Response taskPageResponse(
+  List<Map<String, Object?>> items, {
+  int page = 1,
+  int limit = 20,
+  int? total,
+}) => jsonResponse(200, {
+  'items': items,
+  'page': page,
+  'limit': limit,
+  'total': total ?? items.length,
+});
+
+/// Whether [request] is `GET /tasks`.
+bool isListTasks(http.Request request) =>
+    request.method == 'GET' && request.url.path.endsWith('/tasks');
+
+/// Whether [request] is `PATCH /tasks/{taskId}`.
+bool isUpdateTask(http.Request request) =>
+    request.method == 'PATCH' && request.url.path.contains('/tasks/');
+
+/// The default answers: an accepted sign-in, and an empty task list.
+Future<http.Response> defaultAnswer(http.Request request) async =>
+    isListTasks(request) ? taskPageResponse(const []) : loginAccepted();
+
 /// A stand-in for the TaskNest API: it records every request and answers with [handler].
 class FakeTaskNest {
   final List<http.Request> requests = [];
 
-  /// How the next request is answered. Defaults to an accepted sign-in.
-  Future<http.Response> Function(http.Request request) handler = (_) async =>
-      loginAccepted();
+  /// How the next request is answered. Defaults to [defaultAnswer].
+  Future<http.Response> Function(http.Request request) handler = defaultAnswer;
 
   late final http.Client client = MockClient((request) {
     requests.add(request);
@@ -67,6 +106,11 @@ class FakeTaskNest {
 
   List<http.Request> get loginRequests =>
       requests.where((r) => r.url.path.endsWith('/auth/login')).toList();
+
+  List<http.Request> get listRequests => requests.where(isListTasks).toList();
+
+  List<http.Request> get updateRequests =>
+      requests.where(isUpdateTask).toList();
 }
 
 Session buildSession(FakeTaskNest api, TokenStore store) => Session(
